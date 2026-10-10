@@ -243,6 +243,12 @@
           line-height: .95; font-variant-numeric: tabular-nums; }
   .msub { font-family: "IBM Plex Mono", ui-monospace, monospace; font-weight: 600; font-size: 20px;
           letter-spacing: .08em; text-transform: uppercase; color: #6b6558; margin-top: 4px; }
+  .mball { margin-top: 10px; font: 600 15px "IBM Plex Mono", ui-monospace, monospace; color: #23221c;
+           display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; }
+  .mball.weak { font: 500 13px "IBM Plex Sans", system-ui; color: #6e6a5f; }
+  .mball-tag { font: 600 10px "IBM Plex Mono", monospace; letter-spacing: .06em; text-transform: uppercase;
+               color: #6e6a5f; border: 1px solid #ddd7c4; border-radius: 4px; padding: 1px 5px; }
+  .mball.weak .mball-tag { display: none; }
   .mstats { display: flex; gap: 28px; margin-top: 4px; }
   .mstats.mstats3 { gap: 18px; justify-content: space-between; }
   .mstats.mstats3 .mmid { font-size: 27px; }
@@ -1126,6 +1132,7 @@
     <div class="mtop" style="padding-top:10px">
       <span class="mstatus" id="mStatus"><span class="mdot" id="mDot"></span><span id="mStatusTxt">Not connected</span></span>
       <span style="flex:1"></span>
+      <button class="mchip" id="mBallChip" aria-pressed="false" hidden style="white-space:nowrap">Ball cam</button>
       <button class="mchip" id="mStrikeChip" aria-pressed="false" hidden>Strike</button>
       <button class="mchip" id="mDetailToggle" aria-pressed="false" hidden>Simple</button>
     </div>
@@ -1147,6 +1154,7 @@
           <div class="mlabel mtappable" id="mHeroLabel" data-explain="tempo">Ready when you are</div>
           <div class="mbig" id="mHeroNum">—</div>
           <div class="msub" id="mHeroSub"></div>
+          <div class="mball" id="mBallLine" hidden><span id="mBallTxt"></span><span class="mball-tag">unvalidated</span></div>
           <svg id="mBand" width="100%" viewBox="0 0 340 34" style="display:none;margin:20px 0 22px"></svg>
         </div>
         <div class="mpage" id="mPageTrace" hidden>
@@ -1672,7 +1680,7 @@
 const DATA = null;
 // Build stamp, injected by scripts/build_web.py (git sha + date). Shown in the
 // footer / session summary so a bug report can name the exact build.
-const BUILD = "e01a059 · 2026-10-10";
+const BUILD = "9f22493 · 2026-10-10";
 for (const id of ["buildStamp", "mBuildStamp"]) {
   const e = document.getElementById(id);
   if (e) e.textContent = BUILD && !BUILD.startsWith("/*") ? "Downrange build " + BUILD : "Downrange · dev";
@@ -2492,6 +2500,243 @@ function noteNoStrike(m, why){
      only 2 were silent, while 6 of the 8 silent swings were perfectly real
      ones the microphone missed. The timing gate caught 5 of 5. So silence is
      recorded and reported, and nothing is concluded from it. */
+}
+
+/* ---------- Ball camera: from per-frame detections to ball flight ----------
+   The phone (BallCam.swift) finds the ball in each 240 fps frame and reports
+   where it is and how big it looks. Everything that turns that into ball
+   speed, launch and start direction lives here, where it can be tested and
+   fixed with a push instead of a rebuild.
+
+   The idea that makes one camera enough: a golf ball is always 42.67 mm, so
+   its apparent diameter in pixels IS its distance, Z = f*B/d. Each frame
+   carries its own range; the ball is its own ruler. Its address position,
+   averaged over many still frames before the swing, anchors the line.
+
+   Payload from native (all image coordinates are in the sensor's native
+   landscape orientation - Apple documents it as landscape with the home
+   button on the right, which is also the space of captureDevicePoint taps):
+     { v:1, W, H, fx, fy, cx, cy, kSrc, fps,
+       grav:[gx,gy,gz]   CoreMotion gravity, DEVICE frame, units of g
+       addr:{u,v,d,n}    address ball, averaged over n frames
+       tgt:{u,v}|null    target tap; sets the zero for start direction
+       tp                host time of the last frame the ball sat at address
+       obs:[[t,u,v,d,peak],...]  frames after it left }
+
+   Device -> camera axes (camera: x forward along the lens, y left, z up in
+   the image). With the phone's top pointing left the native image is
+   upright, so image-up is device +x, image-left is device +y, and the back
+   lens looks along device -z. This is fixed to the phone's body, so however
+   the phone is mounted, gravity puts the world back the right way up. If
+   it were wrong, the setup sheet's tilt readout would say so on day one. */
+const BALL = {
+  D_M: 0.04267, G: 9.81,
+  SIG_D: 0.5,          // px, diameter noise assumed by the weights
+  MIN_OBS: 5,
+  SPEED_MPH: [15, 220], LAUNCH_DEG: [-10, 70],
+  MPH: 2.23694,
+  TARGET_M: 100,       // nominal distance to the tapped target (see ballFrame)
+};
+function bvNorm(a){ const L = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0]/L, a[1]/L, a[2]/L]; }
+function bvDot(a, b){ return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+function bvCross(a, b){ return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+
+/* World frame: fwd = horizontal toward the target, left, up. */
+function ballFrame(P){
+  const g = P.grav || [0, 0, -1];
+  const gc = [-g[2], g[1], g[0]];                    // gravity in camera axes
+  const up = bvNorm([-gc[0], -gc[1], -gc[2]]);
+  /* The target tap is a ray from the CAMERA, and the camera sits beside the
+     ball, not on its line: 0.6 m to the side puts the ray 0.56 deg off the
+     ball-to-target line at 60 m, and that went straight into every start
+     direction. So the target is placed along its ray at a nominal distance
+     and the line is drawn from the ball to it. Range targets run 45-180 m;
+     across that span this guess costs about 0.4 deg at worst, against 0.56 for
+     ignoring it. */
+  let ref = [1, 0, 0];                               // the lens axis, if no target was tapped
+  if (P.tgt && P.addr){
+    const ray = bvNorm([1, -(P.tgt.u - P.cx)/P.fx, -(P.tgt.v - P.cy)/P.fy]);
+    const X = P.fx * BALL.D_M / P.addr.d;
+    const ball = [X, -(P.addr.u - P.cx)*X/P.fx, -(P.addr.v - P.cy)*X/P.fy];
+    const R = P.tgtDist || BALL.TARGET_M;
+    ref = [ray[0]*R - ball[0], ray[1]*R - ball[1], ray[2]*R - ball[2]];
+  } else if (P.tgt) ref = [1, -(P.tgt.u - P.cx)/P.fx, -(P.tgt.v - P.cy)/P.fy];
+  let fwd = ref.map((x, i) => x - bvDot(ref, up)*up[i]);
+  if (Math.hypot(...fwd) < 1e-6) return null;        // lens pointing straight up or down
+  fwd = bvNorm(fwd);
+  const left = bvCross(up, fwd);
+  // the camera's own tilt, for the setup sheet: pitch of the lens, roll of the image
+  const pitch = Math.asin(Math.max(-1, Math.min(1, bvDot([1,0,0], up)))) * 180/Math.PI;
+  const roll  = Math.atan2(up[1], up[2]) * 180/Math.PI;    // 0 when image-up is world-up
+  return {fwd, left, up, pitch, roll};
+}
+/* Image point + apparent diameter -> world point (camera at the origin). */
+function ballBack(P, Fr, u, v, d){
+  const X = P.fx * BALL.D_M / d;
+  const c = [X, -(u - P.cx) * X / P.fx, -(v - P.cy) * X / P.fy];
+  return [bvDot(c, Fr.fwd), bvDot(c, Fr.left), bvDot(c, Fr.up)];
+}
+
+/* The fit: a straight line (gravity added back) through the address point,
+   weighted by each frame's depth uncertainty, with the impact instant found
+   by search inside the one frame interval where it must lie. */
+function ballFit(P){
+  const out = {ok: false, n: (P.obs || []).length};
+  if (!P || !P.addr || !P.obs || P.obs.length < BALL.MIN_OBS){ out.reason = "too few frames"; return out; }
+  const Fr = ballFrame(P);
+  if (!Fr){ out.reason = "camera pointing straight up or down"; return out; }
+  const A = ballBack(P, Fr, P.addr.u, P.addr.v, P.addr.d);
+  /* Weights come from a SMOOTHED diameter, not each frame's own reading.
+     Weighting by the measured value couples the weight to the error: a frame
+     whose diameter happens to read large gets both a shorter range and more
+     say in the fit, which pulled driver speed ~1 mph low on synthetic shots
+     that were exact without noise. Range is close to linear in time, so
+     1/d is too; a straight-line fit of 1/d gives a clean diameter to weight by. */
+  let sT = 0, sY = 0, sTT = 0, sTY = 0;
+  const n0 = P.obs.length, tRef = P.obs[0][0];
+  for (const o of P.obs){ const t = o[0] - tRef, y = 1 / o[3]; sT += t; sY += y; sTT += t*t; sTY += t*y; }
+  const slope = (n0*sTY - sT*sY) / Math.max(n0*sTT - sT*sT, 1e-18), icpt = (sY - slope*sT) / n0;
+  const dSmooth = o => { const y = icpt + slope * (o[0] - tRef); return y > 0 ? 1 / y : o[3]; };
+  const pts = P.obs.map(o => { const ds = dSmooth(o);
+    return {t: o[0], p: ballBack(P, Fr, o[1], o[2], o[3]),
+            w: 1 / Math.pow((P.fx * BALL.D_M / ds) * BALL.SIG_D / ds, 2)}; });
+  // the ball must move away from a camera behind it, or across one beside it:
+  // either way its range must not collapse. A shrinking-then-growing blob is not a ball.
+  const t1 = pts[0].t, tp = typeof P.tp === "number" ? P.tp : t1 - 1/(P.fps || 240);
+  /* For a trial impact instant, the best line through the address point has
+     a closed form; what is left is a one-dimensional search for the instant.
+     It must be searched finely: the frames just after impact carry the most
+     weight and the least elapsed time, so a 0.1 ms error in the instant was
+     worth 0.6-0.9 mph of bias with no noise at all. */
+  const solve = t0 => {
+    let num = [0,0,0], den = 0;
+    for (const q of pts){
+      const dt = q.t - t0; if (dt <= 0) continue;
+      const g = 0.5 * BALL.G * dt * dt;
+      for (let k = 0; k < 3; k++) num[k] += q.w * dt * (q.p[k] + (k === 2 ? g : 0) - A[k]);
+      den += q.w * dt * dt;
+    }
+    if (den <= 0) return null;
+    const vel = num.map(x => x / den);
+    let r = 0, wsum = 0;
+    for (const q of pts){
+      const dt = q.t - t0; if (dt <= 0) continue;
+      const g = 0.5 * BALL.G * dt * dt;
+      for (let k = 0; k < 3; k++){
+        const e = q.p[k] + (k === 2 ? g : 0) - A[k] - vel[k] * dt;
+        r += q.w * e * e;
+      }
+      wsum += q.w;
+    }
+    return {r, vel, t0, rms: Math.sqrt(r / Math.max(wsum, 1e-12))};
+  };
+  let lo = tp, hi = t1 - 1e-6, best = null;
+  const GR = (Math.sqrt(5) - 1) / 2;
+  let x1 = hi - GR*(hi - lo), x2 = lo + GR*(hi - lo);
+  let f1 = solve(x1), f2 = solve(x2);
+  for (let it = 0; it < 48 && f1 && f2; it++){
+    if (f1.r < f2.r){ hi = x2; x2 = x1; f2 = f1; x1 = hi - GR*(hi - lo); f1 = solve(x1); }
+    else            { lo = x1; x1 = x2; f1 = f2; x2 = lo + GR*(hi - lo); f2 = solve(x2); }
+  }
+  best = [f1, f2, solve(tp), solve(t1 - 1e-6)].filter(Boolean).sort((p, q) => p.r - q.r)[0] || null;
+  if (!best){ out.reason = "no fit"; return out; }
+  const v = best.vel, sp = Math.hypot(v[0], v[1], v[2]);
+  out.speed_mph = sp * BALL.MPH;
+  out.launch_deg = Math.atan2(v[2], Math.hypot(v[0], v[1])) * 180/Math.PI;
+  out.dir_deg = Math.atan2(-v[1], v[0]) * 180/Math.PI;     // + = right of the target
+  out.t_impact = best.t0;
+  out.rms_m = best.rms;
+  out.pitch_deg = Fr.pitch; out.roll_deg = Fr.roll;
+  out.range_m = Math.hypot(A[0], A[1], A[2]);
+  out.kSrc = P.kSrc || "?";
+  // gates: things a golf ball cannot do
+  const gate = [];
+  if (out.speed_mph < BALL.SPEED_MPH[0] || out.speed_mph > BALL.SPEED_MPH[1]) gate.push("speed out of range");
+  if (out.launch_deg < BALL.LAUNCH_DEG[0] || out.launch_deg > BALL.LAUNCH_DEG[1]) gate.push("launch out of range");
+  if (v[0] <= 0) gate.push("ball travelled away from the target");
+  if (Math.abs(P.obs[0][3] - P.addr.d) > 0.5 * P.addr.d) gate.push("first frame is not the address ball");
+  out.ok = gate.length === 0;
+  if (!out.ok) out.reason = gate.join("; ");
+  return out;
+}
+
+/* --- the ball camera: arrival, pairing, storage ------------------------- */
+/* BallCam.swift finds the ball in each 240 fps frame; ballFit above turns
+   that into speed, launch and start direction. Here a reading is paired with
+   its swing on the same DOT-to-phone clock the strike channel uses. Pairing
+   needs only ~0.1 s - swings are seconds apart - but the camera's impact
+   instant is recorded against the sensor's anyway: it is a second,
+   independent timing of impact, and the comparison is free.
+
+   Every reading is stored with its raw per-frame detections (m.ball_obs), so
+   when the fit improves, or the Toptracer comparison shows a bias, the shots
+   already hit can be re-fitted instead of hit again. And every number carries
+   validated: false until that comparison has been done. */
+const BALLCAM = {MATCH: 0.25, RING: 30};
+let ballCamState = "off", ballCamDetail = "";
+const ballEvents = [];          // readings waiting for their swing
+const ballRecent = [];          // swings that might still be waiting for a reading
+window._nativeBallCam = (state, detail) => {
+  ballCamState = state; ballCamDetail = detail || "";
+  if (typeof renderBallCamUI === "function") renderBallCamUI();
+};
+window._nativeBall = P => {
+  let fit;
+  try { fit = ballFit(P); } catch (e){ fit = {ok: false, reason: "fit failed: " + e.message}; }
+  const mt = fit && typeof fit.t_impact === "number" ? fit.t_impact : (P && P.tp);
+  const ev = {mt, fit, P, used: false, at: performance.now()};
+  ballEvents.push(ev);
+  while (ballEvents.length && performance.now() - ballEvents[0].at > BALLCAM.RING * 1000) ballEvents.shift();
+  // usually the reading lands first (~0.1 s after impact) and the swing
+  // claims it when the detector finishes; if the swing is already in, attach now
+  for (let k = ballRecent.length - 1; k >= 0; k--){
+    const r = ballRecent[k];
+    if (r.sw.metrics.ball) continue;
+    const td = dotTimeOf(mt);
+    if (td == null || Math.abs(td - r.tI) > BALLCAM.MATCH) continue;
+    noteBall(r.sw.metrics, ev, r.tI);
+    cloudRecordSwing(r.sw, r.idx);           // upserts on (session, seq)
+    break;
+  }
+  if (typeof renderAll === "function") renderAll();
+};
+function ballMatch(tI){
+  let best = null, bestD = Infinity;
+  for (const ev of ballEvents){
+    if (ev.used) continue;
+    const td = dotTimeOf(ev.mt);
+    if (td == null) continue;
+    const d = Math.abs(td - tI);
+    if (d <= BALLCAM.MATCH && d < bestD){ best = ev; bestD = d; }
+  }
+  return best;
+}
+function noteBall(m, ev, tI){
+  ev.used = true;
+  const f = ev.fit || {};
+  const td = dotTimeOf(ev.mt);
+  const r1 = (x, k) => (typeof x === "number" && isFinite(x)) ? +x.toFixed(k) : null;
+  m.ball = {ok: !!f.ok, reason: f.reason || null, validated: false,
+            speed_mph: r1(f.speed_mph, 2), launch_deg: r1(f.launch_deg, 2), dir_deg: r1(f.dir_deg, 2),
+            n: f.n || 0, rms_m: r1(f.rms_m, 4), range_m: r1(f.range_m, 3), kSrc: f.kSrc || null,
+            pitch_deg: r1(f.pitch_deg, 1), roll_deg: r1(f.roll_deg, 1),
+            dt_ms: td == null ? null : r1((td - tI) * 1000, 2)};   // camera's impact minus the sensor's
+  m.ball_obs = ev.P;
+}
+function ballOnSwing(sw, rec, idx){
+  const tI = rec.samples[rec.iImpact].t + (rec.imuFrac || 0) / 60;
+  const ev = clockFit ? ballMatch(tI) : null;
+  if (ev) noteBall(sw.metrics, ev, tI);
+  ballRecent.push({sw, idx, tI});
+  if (ballRecent.length > 6) ballRecent.shift();
+}
+function ballWord(m){
+  const b = m && m.ball;
+  if (!b) return null;
+  if (!b.ok) return {txt: `Ball camera: ${b.reason || "no reading"}`, weak: true};
+  const side = Math.abs(b.dir_deg) < 0.5 ? "on line"
+    : `${Math.abs(b.dir_deg).toFixed(1)}° ${b.dir_deg > 0 ? "right" : "left"}`;
+  return {txt: `Ball ${b.speed_mph.toFixed(0)} mph · ${b.launch_deg.toFixed(1)}° up · ${side}`, weak: false};
 }
 
 /* --- sync tap ----------------------------------------------------------- */
@@ -7783,6 +8028,7 @@ function initBleMode(){
       // test 6 of 8 silences were real swings, so a cue would be wrong more
       // often than right.
       sw.club = currentClubTag();
+      ballOnSwing(sw, rec, swings.length);     // the ball camera's reading, if there is one
       const onCourse = uiMode === "round" && round && !round.endedAt;
       if (onCourse) sw.metrics.round_ctx = shotContext();   // rides along in swings.metrics
       swings.push(sw);
@@ -8683,6 +8929,10 @@ function initMobile(){
   el("mStrikeChip").addEventListener("click", () => {
     el("mStrike").hidden = false; renderStrikeUI();
   });
+  el("mBallChip").addEventListener("click", () => {
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.swingcoach)
+      window.webkit.messageHandlers.swingcoach.postMessage({cmd: "ballCamSetup"});
+  });
   el("mStrikeClose").addEventListener("click", () => { el("mStrike").hidden = true; });
   el("mStrike").addEventListener("click", e => {
     if (e.target === el("mStrike")) el("mStrike").hidden = true;
@@ -9058,6 +9308,33 @@ function renderMobile(){
   else if (mScreen === "chip") renderMChip();
   else if (mScreen === "shots") renderMShots();
 }
+/* The ball camera's chip and the line under the tempo. Native-only, like the
+   strike chip: on the desktop page there is no camera bridge, so the feature
+   is absent rather than present and broken. */
+function renderBallCamUI(){
+  const chip = document.getElementById("mBallChip");
+  if (!chip) return;
+  chip.hidden = !NATIVE_BLE;
+  if (!NATIVE_BLE) return;
+  const live = ["locked", "shot", "missed", "seeking", "lost"].includes(ballCamState);
+  const ready = ballCamState === "locked" || ballCamState === "shot" || ballCamState === "missed";
+  chip.setAttribute("aria-pressed", String(live));
+  chip.textContent = live ? (ready ? "Ball cam \u25CF" : "Ball cam \u25CB") : "Ball cam";
+  chip.style.color = ready ? "#3c4a30" : "";
+  chip.title = ballCamDetail || "";
+}
+function renderBallLine(m){
+  const line = document.getElementById("mBallLine");
+  if (!line) return;
+  const w = ballWord(m);
+  const camOn = ["locked", "shot", "missed", "seeking", "lost", "aim"].includes(ballCamState);
+  if (!w && !camOn){ line.hidden = true; return; }
+  line.hidden = false;
+  const t = w || {txt: ballCamState === "seeking" || ballCamState === "lost"
+    ? "Ball camera is looking for the ball" : "Ball camera didn't catch this one", weak: true};
+  line.classList.toggle("weak", !!t.weak);
+  document.getElementById("mBallTxt").textContent = t.txt;
+}
 /* The strike channel's controls. The chip only appears inside the iOS shell,
    where there is a microphone bridge to talk to; on the desktop page the whole
    feature is simply absent rather than present and broken. */
@@ -9123,6 +9400,7 @@ function renderMRange(){
   // pages and the club/path stat row.
   el("mDetailToggle").hidden = !has;
   renderStrikeUI();
+  renderBallCamUI();
   el("mDetailToggle").textContent = mDetail ? "Detailed" : "Simple";
   el("mDetailToggle").setAttribute("aria-pressed", String(mDetail));
   el("mStats").hidden = !has || !mDetail;
@@ -9148,6 +9426,7 @@ function renderMRange(){
   el("mHeroNum").textContent = fmt1(m.tempo_ratio);
   el("mHeroSub").textContent = `: 1 · ` +
     (m.tempo_ratio >= 2.5 && m.tempo_ratio <= 3.5 ? "inside target band" : "target 2.5–3.5");
+  renderBallLine(m);
   // band bar
   const svg = el("mBand");
   svg.textContent = "";

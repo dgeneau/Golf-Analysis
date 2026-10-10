@@ -52,6 +52,7 @@ struct WebContainer: UIViewRepresentable {
         WatchLink.shared.start()
         LocationTrail.shared.evaluator = evaluate
         SwingAudio.shared.evaluator = evaluate   // the strike channel: see SwingAudio.swift
+        BallCam.shared.evaluator = evaluate      // the ball camera: see BallCam.swift
 
         webView.load(URLRequest(url: WebContainer.appURL))
         return webView
@@ -77,6 +78,8 @@ struct WebContainer: UIViewRepresentable {
             case "pick": ble.pick(id: body["id"] as? String ?? "")   // locked-phone swings
             case "micOn": SwingAudio.shared.start()
             case "micOff": SwingAudio.shared.stop()
+            case "ballCamSetup": BallCam.shared.openSetup()
+            case "ballCamOff": BallCam.shared.stop()
             case "disconnect":
                 ble.disconnect()
                 LocationTrail.shared.stop()
