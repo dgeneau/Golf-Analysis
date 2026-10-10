@@ -1,5 +1,6 @@
 import AVFoundation
 import QuartzCore
+import UIKit
 
 /// The strike channel.
 ///
@@ -25,6 +26,48 @@ final class SwingAudio {
 
     private let engine = AVAudioEngine()
     private(set) var running = false
+    /// What the page asked for, separate from whether the engine is actually
+    /// running. iOS stops the engine on its own - the phone locking, a call or
+    /// notification, Siri, AirPods arriving - and says nothing. On 2026-10-09
+    /// that left `running` true with a dead engine after swing 4: the page
+    /// believed it was listening for 41 more swings, and `start()` refused to
+    /// restart because the flag said it was already running. Now the engine is
+    /// rebuilt whenever iOS hands the audio back, and every pause is reported.
+    private var wanted = false
+
+    private init() {
+        let nc = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: session,
+                       queue: .main) { [weak self] note in
+            guard let self, self.wanted,
+                  let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            if type == .began {
+                self.teardown()
+                self.report("paused", "Another app or a call took the microphone. It comes back when they're done.")
+            } else {
+                self.restart()
+            }
+        }
+        // a route or format change (AirPods, a cable) stops the engine outright
+        nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
+                       queue: .main) { [weak self] _ in self?.restart() }
+        nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session,
+                       queue: .main) { [weak self] _ in self?.restart() }
+        // no background audio: a locked phone cannot listen, so say so, and
+        // pick straight back up on unlock
+        nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil,
+                       queue: .main) { [weak self] _ in
+            guard let self, self.wanted else { return }
+            self.report("paused", "The microphone can't listen while the phone is locked. It resumes when you unlock.")
+        }
+        nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil,
+                       queue: .main) { [weak self] _ in
+            guard let self, self.wanted else { return }
+            if !self.engine.isRunning { self.restart() } else { self.report("on", "listening") }
+        }
+    }
 
     // MARK: detector state (touched only on the audio thread)
     private var hpX1: Float = 0, hpY1: Float = 0     // 2× one-pole high-pass,
@@ -55,7 +98,9 @@ final class SwingAudio {
     // MARK: - control
 
     func start() {
-        guard !running else { return }
+        wanted = true
+        if running && engine.isRunning { report("on", "listening"); return }
+        if running { teardown() }        // flag up, engine dead: the 10-09 failure
         let proceed: (Bool) -> Void = { [weak self] ok in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -74,12 +119,26 @@ final class SwingAudio {
     }
 
     func stop() {
+        wanted = false
+        teardown()
+        report("off", "")
+    }
+
+    /// Take the engine down without changing what the page wants.
+    private func teardown() {
         guard running else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         running = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        report("off", "")
+    }
+
+    /// Rebuild after iOS stopped the engine. Only while the page wants it, and
+    /// only in the foreground - in the background `setActive` would fail.
+    private func restart() {
+        guard wanted, UIApplication.shared.applicationState != .background else { return }
+        teardown()
+        begin()
     }
 
     private func begin() {

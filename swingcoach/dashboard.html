@@ -2292,12 +2292,42 @@ window._nativeStrike = ev => {
   while (strikes.length && strikes[0].mt < cut) strikes.shift();
   if (tapCal.armed) tapStrike(st);
 };
+/* The microphone's heartbeat. The phone sends a level reading five times a
+   second while it listens. On 2026-10-09 it stopped after swing 4 and never
+   came back - the phone locked, or something else took the audio - while the
+   page went on believing it was listening, so 41 swings were filed as "not
+   heard" when nothing was listening at all. iOS stops the audio engine
+   without a word in those cases, and the native flag stayed "running", so it
+   could not even be switched back on. Now a missing heartbeat is noticed
+   within ~1.5 s, swings in that gap are filed as deaf (not as misses), and
+   the page revives it: an off/on pair resets the native flag and restarts the
+   engine, on the build already installed. */
+let micWanted = false, micBeatAt = 0, micRevives = 0;
+const MIC_BEAT_MS = 1500;
 window._nativeMic = (state, detail, level) => {
-  if (state === "level"){ micLevelDb = (level == null ? null : +level); }
-  else { micState = state; micDetail = detail || ""; if (state !== "on") micLevelDb = null; }
+  if (state === "level"){ micLevelDb = (level == null ? null : +level); micBeatAt = performance.now(); }
+  else {
+    micState = state; micDetail = detail || "";
+    if (state === "on") micBeatAt = performance.now();
+    else micLevelDb = null;
+  }
   if (typeof renderStrikeUI === "function") renderStrikeUI();
 };
 function micArmed(){ return micState === "on"; }
+function micAlive(){ return micArmed() && performance.now() - micBeatAt < MIC_BEAT_MS; }
+setInterval(() => {
+  if (!micWanted || document.visibilityState !== "visible") return;
+  const stale = performance.now() - micBeatAt > MIC_BEAT_MS;
+  if ((micState === "on" && stale) || micState === "paused"){
+    micRevives++;
+    micState = "starting";
+    micDetail = "The microphone stopped \u2014 the phone locked, or another app took the audio. Restarting\u2026";
+    micBeatAt = performance.now();          // one attempt per window, not a storm
+    micSend("micOff");
+    setTimeout(() => { if (micWanted) micSend("micOn"); }, 400);
+    if (typeof renderStrikeUI === "function") renderStrikeUI();
+  }
+}, 1000);
 function micSend(cmd){
   if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.swingcoach)
     window.webkit.messageHandlers.swingcoach.postMessage({cmd});
@@ -2447,6 +2477,9 @@ function noteStrike(m, rec, hit){
       + `${Math.abs(m.impact_shift_samples)} samples to match the strike the microphone heard.`);
 }
 function noteNoStrike(m, why){
+  // Wanted on, but not listening (stalled, paused, restarting): say so, and
+  // keep it out of the heard/missed count, where it would read as a miss.
+  if (micWanted && !micAlive()){ m.strike_deaf = true; return; }
   if (!micArmed() || !clockFit) return;
   strikeMissed++;
   m.strike_heard = false;
@@ -6522,6 +6555,10 @@ function rsStrikeRows(rows){
   const out = [];
   for (const r of (Array.isArray(rows) ? rows : [])){
     const m = r.m;
+    if (m && m.strike_deaf){ out.push({n: r.n, club: r.club_id, clipped: r.clipped, deaf: true,
+      heard: false, rejected: 0, offMs: null, offSamp: null, shift: 0, frac: 0, snr: null,
+      bright: null, crest: null, nCands: null, altOffMs: null, altCrest: null, altBright: null,
+      ref: "none", clockMs: null, tempo: m.tempo_ratio}); continue; }
     if (!m || m.strike_heard === undefined) continue;
     out.push({n: r.n, club: r.club_id, clipped: r.clipped,
       heard: !!m.strike_heard,
@@ -6543,9 +6580,24 @@ function rsStrikeRows(rows){
   }
   return out;
 }
-function rsStrikeSummary(rows){
+function rsStrikeSummary(rowsAll){
+  const deaf = rowsAll.filter(r => r.deaf).length;
+  const rows = rowsAll.filter(r => !r.deaf);
+  /* Sessions recorded before the heartbeat existed cannot say when the
+     microphone died; they can only show it. A run of 8+ swings with nothing
+     at all in the window - no sound, not even a quiet one rejected as a
+     neighbour's - right after swings that were heard is a stopped
+     microphone, not a string of missed balls. 2026-10-09: heard 1-4, then
+     41 in a row of nothing. */
+  let dead = null;
+  for (let i = 0, run = 0, start = 0; i < rows.length; i++){
+    const silent = !rows[i].heard && !rows[i].rejected;
+    if (silent){ if (!run) start = i; run++; } else run = 0;
+    if (run >= 8 && start > 0 && rows.slice(0, start).some(r => r.heard)
+        && (!dead || run > dead.len)) dead = {from: rows[start].n, len: run};
+  }
   const n = rows.length;
-  if (!n) return null;
+  if (!n) return deaf ? {n: 0, deaf, heard: 0, missed: 0, rejected: 0, dead: null} : null;
   const heard = rows.filter(r => r.heard);
   const offs = heard.map(r => r.offMs).filter(v => v != null);
   const med = offs.length ? median(offs) : null;
@@ -6554,7 +6606,7 @@ function rsStrikeSummary(rows){
   const scat = offs.length >= 3 ? median(offs.map(v => Math.abs(v - med))) * 1.4826 : null;
   const clocks = rows.map(r => r.clockMs).filter(v => v != null);
   const shifted = heard.filter(r => Math.abs(r.shift) >= 1).length;
-  return {n, heard: heard.length, missed: n - heard.length,
+  return {n, deaf, dead, heard: heard.length, missed: n - heard.length,
           rejected: rows.filter(r => r.rejected).length,
           med, scat, shifted,
           scatSamples: scat != null ? scat / (1000 / 60) : null,
@@ -6580,6 +6632,13 @@ function rsRenderStrike(hostId, rows){
     return d;
   };
   line(`${S.heard} of ${S.n} swings heard`, true);
+  if (S.deaf)
+    line(`${S.deaf} more swing${S.deaf === 1 ? " was" : "s were"} hit while the microphone wasn't `
+       + "listening (the phone locked, or another app took the audio). They aren't counted as misses.");
+  if (S.dead)
+    line(`From swing ${S.dead.from}, nothing at all was heard for ${S.dead.len} swings in a row \u2014 `
+       + "not even a quiet sound. That is the microphone stopping, not missed balls, so the scatter "
+       + "below rests only on the swings before it.");
   if (S.med != null){
     line(`The microphone put impact a median ${S.med >= 0 ? "" : "−"}${Math.abs(S.med).toFixed(1)} ms `
        + `${S.med >= 0 ? "after" : "before"} the sensor's own call`
@@ -6662,7 +6721,7 @@ function rsRenderStrike(hostId, rows){
 function rsExportDiagnostics(src){
   const cols = ["swing","club","clipped","heard","rejected","offset_ms","offset_samples",
                 "impact_shift_samples","impact_frac","snr_db","bright","crest","ref",
-                "clock_resid_ms","tempo","n_candidates","alt_offset_ms","alt_crest","alt_bright"];
+                "clock_resid_ms","tempo","n_candidates","alt_offset_ms","alt_crest","alt_bright","listening"];
   const lines = [cols.join(",")];
   for (const r of src)
     lines.push([r.n, r.club || "", r.clipped ? 1 : 0, r.heard ? 1 : 0, r.rejected,
@@ -6677,7 +6736,7 @@ function rsExportDiagnostics(src){
       r.nCands == null ? "" : r.nCands,
       r.altOffMs == null ? "" : r.altOffMs.toFixed(3),
       r.altCrest == null ? "" : r.altCrest.toFixed(1),
-      r.altBright == null ? "" : r.altBright.toFixed(3)].join(","));
+      r.altBright == null ? "" : r.altBright.toFixed(3), r.deaf ? 0 : 1].join(","));
   const name = `downrange-strike-${new Date().toISOString().replace(/[:T]/g,"-").slice(0,19)}.csv`;
   const blob = new Blob([lines.join("\n")], {type: "text/csv"});
   (async () => {
@@ -8629,8 +8688,10 @@ function initMobile(){
     if (e.target === el("mStrike")) el("mStrike").hidden = true;
   });
   el("mStrikeToggle").addEventListener("click", () => {
-    if (micArmed()){ micSend("micOff"); micState = "off"; micLevelDb = null; }
-    else { micState = "starting"; micDetail = "asking for the microphone…"; micSend("micOn"); }
+    // decide on intent, not state: mid-restart the state is "starting", and a
+    // tap then must still be able to switch it off
+    if (micWanted || micArmed()){ micWanted = false; micSend("micOff"); micState = "off"; micLevelDb = null; }
+    else { micWanted = true; micState = "starting"; micDetail = "asking for the microphone…"; micSend("micOn"); }
     renderStrikeUI();
   });
   el("mStrikeDist").addEventListener("change", e => {
@@ -9024,7 +9085,8 @@ function renderStrikeUI(){
 
   const lines = [];
   if (micState === "denied" || micState === "error") lines.push(micDetail);
-  else if (!micArmed()) lines.push(micState === "starting" ? micDetail : "Off — impact is timed from the sensor alone.");
+  else if (!micArmed()) lines.push(micState === "starting" || micState === "paused"
+    ? micDetail : "Off — impact is timed from the sensor alone.");
   else {
     lines.push(micDetail || "Listening.");
     if (!clockFit) lines.push("Waiting on the sensor clock — a second or two of streaming.");
