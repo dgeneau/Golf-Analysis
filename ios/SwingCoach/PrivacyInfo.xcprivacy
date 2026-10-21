@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Required by App Store Connect for apps that touch Apple's
+	     "required reason" APIs. Downrange touches two:
+	     - UserDefaults: remembers which DOT sensor you last connected
+	       (sc.lastDotId), read only by this app. Reason CA92.1.
+	     - System boot time: CACurrentMediaTime / host time stamps every
+	       sensor sample, strike and camera frame so they can be lined up
+	       against each other. Elapsed-time measurement only. Reason 35F9.1.
+	     No tracking, no tracking domains. What the app collects for its
+	     own features (email for sign-in, swing data, round GPS) is declared
+	     in App Store Connect's privacy section before App Store release;
+	     TestFlight does not need it. -->
+	<key>NSPrivacyTracking</key>
+	<false/>
+	<key>NSPrivacyTrackingDomains</key>
+	<array/>
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>CA92.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>35F9.1</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>
