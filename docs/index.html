@@ -1680,7 +1680,7 @@
 const DATA = null;
 // Build stamp, injected by scripts/build_web.py (git sha + date). Shown in the
 // footer / session summary so a bug report can name the exact build.
-const BUILD = "4ecf348 · 2026-10-22";
+const BUILD = "bc74cdb · 2026-10-22";
 for (const id of ["buildStamp", "mBuildStamp"]) {
   const e = document.getElementById(id);
   if (e) e.textContent = BUILD && !BUILD.startsWith("/*") ? "Downrange build " + BUILD : "Downrange · dev";
@@ -4165,14 +4165,15 @@ function currentFixOrNull(){
 
 const CLUSTER_M = 12;    // swings within this radius are the same shot attempt
 const CLUSTER_S = 60;    // fallback window when GPS is unavailable
-function addShot(sw, swingIndex, epImpact){
+function addShot(sw, swingIndex, epImpact, holeOverride){
   // Place the shot at the swing's own moment: for live swings ep ≈ now, but a
   // swing replayed from the locked-phone buffer gets its position from the
   // GPS trail at impact time, not from wherever the phone woke up.
   const ep = epImpact || Date.now();
   const fix = trailFixAt(ep) || currentFixOrNull();
   const shot = {
-    n: round.shots.length + 1, hole: round.currentHole, club: currentClubTag(),
+    n: round.shots.length + 1, hole: holeOverride || round.currentHole,
+    club: sw.club && typeof sw.club.inches === "number" ? sw.club : currentClubTag(),
     t: ep, swingIndex,
     lat: fix ? fix.lat : null, lon: fix ? fix.lon : null,
     acc: fix ? Math.round(fix.acc) : null,
@@ -4197,7 +4198,7 @@ function addShot(sw, swingIndex, epImpact){
   // Practice-swing filter: a swing from (near) the same spot as the previous
   // shot on this hole means the earlier detection was a practice swing or a
   // re-hit — the LAST swing at a location is the one that counts.
-  const sameHole = prev && prev.hole === round.currentHole && !round.holeBreakSincePrev;
+  const sameHole = prev && prev.hole === shot.hole && !round.holeBreakSincePrev;
   let clustered = false;
   if (sameHole){
     if (prev.lat != null && shot.lat != null)
@@ -4437,8 +4438,9 @@ function renderMShots(){
   }
 }
 
-function setHole(n){
+function setHole(n, at){
   round.currentHole = Math.min(18, Math.max(1, n));
+  round.holeAt = at || Date.now();   // the newer hole change wins (watch vs phone)
   ensureHole(round.currentHole);
   round.holeBreakSincePrev = true;   // don't measure across the walk to the tee
   frameHole(round.currentHole);
@@ -4500,7 +4502,10 @@ function holeTotals(h){
   const shots = round.shots.filter(s => s.hole === h).length;
   const hr = round.holes[h] || {};
   const putts = hr.putts || 0, penalties = hr.penalties || 0;
-  return {shots, putts, penalties, total: shots + putts + penalties};
+  // A score confirmed on the watch is what the golfer says they took; the
+  // detected shots stay as they are for distances and analytics.
+  const total = hr.score != null ? hr.score : shots + putts + penalties;
+  return {shots, putts, penalties, total, confirmed: hr.score != null};
 }
 function roundTotal(){
   let t = 0;
@@ -5758,8 +5763,11 @@ function initRoundControls(){
   on("resumeRoundBtn", () => { round = loadSavedRound(); if (!round) return; renderAll(); });
   on("puttBtn", () => {
     ensureHole(round.currentHole);
-    round.holes[round.currentHole].putts++;
-    cloudRecordPutts(round.currentHole, round.holes[round.currentHole].putts);
+    const hrp = round.holes[round.currentHole];
+    hrp.putts++;
+    if (hrp.score != null) hrp.score++;   // a confirmed score moves with it
+    hrp.at = Date.now();
+    cloudRecordPutts(round.currentHole, hrp.putts);
     saveRound(); renderAll();
   });
   on("nextHoleBtn", () => changeHole(1));
@@ -7888,8 +7896,11 @@ window._nativeSamples = (arr, meta) => {
     dotLastAt = Date.now();
     if (sensorPref === "watch") return;   // one sensor feeds the detector at a time
   }
+  // The watch says which club and hole each swing belongs to; it rides on the
+  // samples so a swing replayed long after (phone was locked) keeps them.
+  const wm = (src === "watch" && meta && (meta.club || meta.hole)) ? {club: meta.club || null, hole: meta.hole || null} : null;
   if (typeof window._feedSample === "function")
-    for (const s of arr){ s.src = src; window._feedSample(s); }
+    for (const s of arr){ s.src = src; if (wm) s.wm = wm; window._feedSample(s); }
 };
 window._nativeDevices = list => {
   nativeDevices = Array.isArray(list) ? list : [];
@@ -7965,6 +7976,112 @@ function watchStop(){
   if (watchInfo) window.webkit.messageHandlers.swingcoach.postMessage({cmd: "watchStop"});
   else toast("Tap Stop on the watch to end the session");
 }
+
+/* ---------- The watch as a round companion ----------
+   With the phone in a pocket this page's JS is suspended, so the watch can't
+   ask the phone anything mid-round. Instead the phone hands the watch what it
+   needs up front: the course's greens and tees, pars, your bag, your club
+   distances, the scorecard so far and the last swing. The watch then works
+   from its own GPS until the phone is next awake. Edits go both ways, each
+   stamped with when it was made ("at"); the newer one wins on both sides. */
+let watchCtxLast = "", watchCtxTimer = null;
+const r6 = v => Math.round(v * 1e6) / 1e6;
+const rN = (v, k) => v == null || !isFinite(v) ? null : Math.round(v * k) / k;
+function thinPoly(poly, max){
+  if (!poly || poly.length <= (max || 24)) return poly || [];
+  const step = poly.length / (max || 24), out = [];
+  for (let i = 0; i < poly.length; i += step) out.push(poly[Math.floor(i)]);
+  return out;
+}
+// Same rule as currentGreen(): the green nearest the end of the hole's line.
+function greenIndexForHole(h){
+  if (!course || !h || !h.line || !h.line.length) return null;
+  const end = h.line[h.line.length - 1];
+  let best = null, bd = 1e12;
+  course.greens.forEach((g, i) => {
+    const d = haversineM({lat: end[0], lon: end[1]}, {lat: g.centroid[0], lon: g.centroid[1]});
+    if (d < bd){ bd = d; best = i; }
+  });
+  return bd < 150 ? best : null;
+}
+function watchCtx(){
+  const active = !!(round && !round.endedAt && !round.pastSession);
+  const ctx = {
+    v: 1, unit: round && round.unit === "m" ? "m" : "yd", club: clubId,
+    bag: myBag.map(c => { const d = CLUBS.find(x => x.id === c.id);
+                          return {id: c.id, name: d ? d.name : c.id, in: c.inches}; }),
+    dist: clubDistanceStats().filter(s => s.n >= 2)
+            .map(s => ({id: s.id, avg: Math.round(s.avg_m), n: s.n})),
+    round: null, last: null,
+  };
+  if (active){
+    const holes = [], greens = [];
+    if (course){
+      for (const g of course.greens || [])
+        greens.push({c: g.centroid.map(r6), p: thinPoly(g.poly).map(q => q.map(r6))});
+      for (const hh of course.holes || [])
+        holes.push({n: hh.ref, par: hh.par || null,
+                    tee: hh.line && hh.line.length ? hh.line[0].map(r6) : null,
+                    g: greenIndexForHole(hh)});
+    }
+    const card = {};
+    for (const k of Object.keys(round.holes)){
+      const n = +k, hr = round.holes[n], ht = holeTotals(n);
+      card[n] = {shots: ht.shots, putts: hr.putts || 0, pen: hr.penalties || 0,
+                 score: hr.score != null ? hr.score : null, at: hr.at || 0,
+                 par: (holeMeta(n) || {}).par || hr.par || null};
+    }
+    ctx.round = {id: round.startedAt, course: course ? (course.name || "Course") : null,
+                 hole: round.currentHole, holeAt: round.holeAt || 0, holes, greens, card};
+  }
+  const sw = swings[swings.length - 1];
+  if (sw){
+    const m = sw.metrics;
+    ctx.last = {n: swings.length, sensor: m.sensor || "dot", club: (sw.club && sw.club.id) || null,
+                tempo: rN(m.tempo_ratio, 100), back: rN(m.backswing_s, 100), down: rN(m.downswing_s, 100),
+                plane: rN(m.swing_plane_tilt_deg, 10), turn: rN(m.backswing_rotation_deg, 1),
+                hand: rN(m.hand_speed_mph, 10), club_mph: rN(clubSpeedMph(sw), 10),
+                implausible: !!m.implausible};
+  }
+  return ctx;
+}
+function pushWatchCtx(){
+  if (!NATIVE_BLE || watchCtxTimer) return;
+  watchCtxTimer = setTimeout(() => {
+    watchCtxTimer = null;
+    let s;
+    try { s = JSON.stringify(watchCtx()); } catch (e) { return; }
+    if (s === watchCtxLast) return;
+    watchCtxLast = s;
+    window.webkit.messageHandlers.swingcoach.postMessage({cmd: "watchCtx", json: s});
+  }, 800);
+}
+window._watchCmd = c => {
+  if (!c || !c.cmd) return;
+  if (c.cmd === "club" && CLUBS.some(x => x.id === c.id)){
+    clubId = c.id;
+    for (const id of ["clubSel", "mClubSel", "mClubSelR"]){
+      const e = document.getElementById(id); if (e) e.value = clubId;
+    }
+    try { localStorage.setItem("swingcoach-club", JSON.stringify({id: clubId, in: customIn})); } catch (e) {}
+  } else if (c.cmd === "hole" && round && !round.endedAt){
+    const n = +c.n;
+    if (n >= 1 && n <= 18 && (+c.at || 0) > (round.holeAt || 0)) setHole(n, +c.at);
+  } else if (c.cmd === "holeScore" && round && !round.endedAt){
+    const n = +c.hole;
+    if (!(n >= 1 && n <= 18)) return;
+    ensureHole(n);
+    const hr = round.holes[n];
+    if ((+c.at || 0) >= (hr.at || 0)){
+      hr.putts = Math.max(0, Math.round(+c.putts || 0));
+      hr.score = c.score == null ? null : Math.max(1, Math.round(+c.score));
+      hr.at = +c.at || Date.now();
+      cloudRecordPutts(n, hr.putts);
+      saveRound();
+    }
+  }
+  renderAll();
+};
 function openPicker(){
   nativeDevices = [];
   document.getElementById("mPickOther").hidden = false;
@@ -8185,6 +8302,11 @@ function initBleMode(){
       // test 6 of 8 silences were real swings, so a cue would be wrong more
       // often than right.
       sw.club = currentClubTag();
+      const wm = (rec.samples[rec.iImpact] || {}).wm;
+      if (wm && wm.club && CLUBS.some(x => x.id === wm.club)){
+        const ins = bagInches(wm.club);
+        sw.club = {id: wm.club, inches: ins != null ? ins : sw.club.inches};
+      }
       tagSensor(sw, rec);
       ballOnSwing(sw, rec, swings.length);     // the ball camera's reading, if there is one
       const onCourse = uiMode === "round" && round && !round.endedAt;
@@ -8193,7 +8315,7 @@ function initBleMode(){
       selected = swings.length - 1;
       cloudRecordSwing(sw, swings.length - 1);
       if (onCourse)
-        addShot(sw, swings.length - 1, rec.samples[rec.iImpact].ep || Date.now());
+        addShot(sw, swings.length - 1, rec.samples[rec.iImpact].ep || Date.now(), wm && wm.hole);
       renderAll();
     }
   }
@@ -8857,6 +8979,7 @@ function updateBadge(){
 }
 
 function renderAll(){
+  pushWatchCtx();
   renderAuth();
   const mw = document.getElementById("mobileWrap");
   if (mw){
@@ -9170,8 +9293,11 @@ function initMobile(){
   });
   el("mPuttBtn").addEventListener("click", () => {
     ensureHole(round.currentHole);
-    round.holes[round.currentHole].putts++;
-    cloudRecordPutts(round.currentHole, round.holes[round.currentHole].putts);
+    const hrp = round.holes[round.currentHole];
+    hrp.putts++;
+    if (hrp.score != null) hrp.score++;   // a confirmed score moves with it
+    hrp.at = Date.now();
+    cloudRecordPutts(round.currentHole, hrp.putts);
     saveRound(); renderAll();
   });
   el("mNextBtn").addEventListener("click", () => changeHole(1));
@@ -9187,6 +9313,8 @@ function initMobile(){
     ensureHole(round.currentHole);
     const hr = round.holes[round.currentHole];
     hr.penalties = (hr.penalties || 0) + 1;
+    if (hr.score != null) hr.score++;
+    hr.at = Date.now();
     cloudRecordPutts(round.currentHole, hr.putts || 0);   // upserts putts+penalties+par
     toast(`Penalty added — hole ${round.currentHole} now ${holeTotals(round.currentHole).total} strokes`);
     el("mSheet").hidden = true;

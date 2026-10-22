@@ -249,14 +249,27 @@ final class WatchMotionManager: NSObject, ObservableObject {
 
     private func ship(_ seg: [S]) {
         guard seg.count >= 40 else { return }   // noise, not a swing
+        // On the main thread: the round model (club, hole) lives there, and
+        // the wrist read-out is a few milliseconds of arithmetic.
+        DispatchQueue.main.async { self.shipOnMain(seg) }
+    }
+
+    private func shipOnMain(_ seg: [S]) {
+        let round = RoundModel.shared
+        let quick = SwingQuick.analyse(
+            seg.map { QSample(t: $0.t, ax: $0.ax, ay: $0.ay, az: $0.az, gx: $0.gx, gy: $0.gy, gz: $0.gz) },
+            leverM: round.clubLeverM)
+        round.didSwing(quick)
         swingId &+= 1
         let t0 = seg[0].t
+        // Trailer on every chunk: UInt16 length + JSON {club, hole, ep0} — see WatchLink.handle.
+        let metaJSON = (try? JSONSerialization.data(withJSONObject: round.swingMeta(t0: t0))) ?? Data()
         let perChunk = 700
         let chunks = stride(from: 0, to: seg.count, by: perChunk).map {
             Array(seg[$0..<min($0 + perChunk, seg.count)])
         }
         for (idx, part) in chunks.enumerated() {
-            var d = Data(capacity: 24 + part.count * 40)
+            var d = Data(capacity: 24 + part.count * 40 + 2 + metaJSON.count)
             d.appendLE(UInt32(0x5357_4732))   // "SWG2": DOT-convention frames
             d.appendLE(swingId)
             d.appendLE(UInt16(idx))
@@ -269,12 +282,12 @@ final class WatchMotionManager: NSObject, ObservableObject {
                     d.appendLE(Float32(v).bitPattern)
                 }
             }
+            d.appendLE(UInt16(metaJSON.count))
+            d.append(metaJSON)
             send(d)
         }
-        DispatchQueue.main.async {
-            self.swingCount += 1
-            WKInterfaceDevice.current().play(.success)
-        }
+        swingCount += 1
+        WKInterfaceDevice.current().play(.success)
     }
 
     private func send(_ data: Data) {
@@ -304,7 +317,17 @@ final class WatchMotionManager: NSObject, ObservableObject {
 
 extension WatchMotionManager: WCSessionDelegate {
     func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState,
-                 error: Error?) {}
+                 error: Error?) {
+        // The phone's last round context, if it sent one while we were asleep.
+        if let json = session.receivedApplicationContext["ctx"] as? String {
+            RoundModel.shared.apply(contextJSON: json)
+        }
+    }
+
+    // The round companion's state from the phone (course, bag, scorecard).
+    func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
+        if let json = applicationContext["ctx"] as? String { RoundModel.shared.apply(contextJSON: json) }
+    }
 
     // The phone's "Stop watch session" button
     func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {

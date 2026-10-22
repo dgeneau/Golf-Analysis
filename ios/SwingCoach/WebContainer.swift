@@ -85,6 +85,8 @@ struct WebContainer: UIViewRepresentable {
                 WatchLink.shared.startSession()
                 LocationTrail.shared.start()   // round mode still wants the GPS trail
             case "watchStop": WatchLink.shared.stopSession()
+            case "watchCtx":
+                if let json = body["json"] as? String { WatchLink.shared.pushContext(json) }
             case "disconnect":
                 ble.disconnect()
                 LocationTrail.shared.stop()
