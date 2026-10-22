@@ -1,23 +1,90 @@
 import Foundation
+import HealthKit
 import WatchConnectivity
 
-/// Receives swing segments from the SwingCoach watch app and injects them
-/// into the web pipeline through the same entry points the DOT uses
-/// (window._nativeSamples / window._nativeStatus). Binary layout is defined
-/// in WatchMotionManager.ship(_:) — keep the two in lockstep.
+/// The phone end of the Apple Watch sensor.
+///
+/// Receives swing segments from the SwingCoach watch app and injects them into
+/// the web pipeline through the same entry point the DOT uses
+/// (window._nativeSamples), tagged {src: "watch", v: frame version} so the page
+/// can keep one sensor feeding the detector at a time. Binary layout is
+/// defined in WatchMotionManager.ship(_:) — keep the two in lockstep.
+///
+/// Page -> phone: watchQuery (report pairing), watchStart (launch the watch
+/// app into a capture session), watchStop.
+/// Phone -> page: window._nativeWatch({paired, installed, reachable}) and
+/// window._nativeWatchEvt(evt, detail).
 final class WatchLink: NSObject {
     static let shared = WatchLink()
 
     /// Injected by WebContainer: runs JS in the hosted page.
     var evaluator: ((String) -> Void)?
 
+    private let health = HKHealthStore()
     private var chunks: [UInt32: [Int: [String]]] = [:]   // swingId → idx → sample JSON
-    private var counts: [UInt32: Int] = [:]
+    private var triedAuth = false
 
     func start() {
         guard WCSession.isSupported() else { return }
         WCSession.default.delegate = self
         WCSession.default.activate()
+    }
+
+    // MARK: page commands
+
+    func report() {
+        let s = WCSession.isSupported() ? WCSession.default : nil
+        let ok = s?.activationState == .activated
+        let paired = ok && (s?.isPaired ?? false)
+        let installed = ok && (s?.isWatchAppInstalled ?? false)
+        let reachable = ok && (s?.isReachable ?? false)
+        evaluator?("window._nativeWatch && window._nativeWatch({paired:\(paired),installed:\(installed),reachable:\(reachable)});")
+    }
+
+    /// Launches the watch app straight into a capture session (the watch's
+    /// WKApplicationDelegate receives the workout configuration).
+    func startSession() {
+        guard HKHealthStore.isHealthDataAvailable() else {
+            event("error", "Health isn't available on this iPhone, so it can't start the watch. Open Downrange on the watch and tap Start session.")
+            return
+        }
+        let cfg = HKWorkoutConfiguration()
+        cfg.activityType = .golf
+        cfg.locationType = .outdoor
+        health.startWatchApp(with: cfg) { [weak self] ok, error in
+            guard let self else { return }
+            if ok { return }   // the watch reports "capturing" once it's running
+            // First time through, the phone may need workout permission before
+            // it is allowed to start a workout on the watch.
+            if !self.triedAuth {
+                self.triedAuth = true
+                self.health.requestAuthorization(toShare: [HKObjectType.workoutType()], read: []) { _, _ in
+                    self.startSession()
+                }
+                return
+            }
+            let why = error?.localizedDescription ?? "unknown error"
+            self.event("error", "Couldn't start the watch (\(why)). Open Downrange on the watch and tap Start session.")
+        }
+    }
+
+    func stopSession() {
+        let session = WCSession.default
+        guard WCSession.isSupported(), session.activationState == .activated else { return }
+        let msg: [String: Any] = ["cmd": "stop"]
+        if session.isReachable {
+            session.sendMessage(msg, replyHandler: nil) { _ in session.transferUserInfo(msg) }
+        } else {
+            session.transferUserInfo(msg)
+        }
+    }
+
+    private func event(_ evt: String, _ detail: String = "") {
+        let d = detail.replacingOccurrences(of: "\\", with: "\\\\")
+                      .replacingOccurrences(of: "'", with: "\\'")
+        DispatchQueue.main.async { [self] in
+            evaluator?("window._nativeWatchEvt ? window._nativeWatchEvt('\(evt)','\(d)') : (window._nativeStatus && window._nativeStatus('\(evt == "stopped" ? "disconnected" : "ready")','Apple Watch \(evt)',null));")
+        }
     }
 
     // MARK: decode + inject
@@ -29,7 +96,14 @@ final class WatchLink: NSObject {
         func u32() -> UInt32 { defer { off += 4 }; return data.readLE(off) }
         func f64() -> Double { defer { off += 8 }; return Double(bitPattern: data.readLE(off)) }
         func f32() -> Double { defer { off += 4 }; return Double(Float32(bitPattern: data.readLE(off))) }
-        guard u32() == 0x5357_4731 else { return }        // "SWG1"
+        let magic = u32()
+        // "SWG1": build-1 watch frames. "SWG2": DOT-convention frames.
+        let version: Int
+        switch magic {
+        case 0x5357_4731: version = 1
+        case 0x5357_4732: version = 2
+        default: return
+        }
         let id = u32()
         let idx = Int(u16()), total = Int(u16())
         let t0 = f64()
@@ -47,38 +121,36 @@ final class WatchLink: NSObject {
         }
         DispatchQueue.main.async { [self] in
             chunks[id, default: [:]][idx] = out
-            counts[id] = total
             guard chunks[id]?.count == total else { return }
             let all = (0..<total).compactMap { chunks[id]?[$0] }.flatMap { $0 }
             chunks[id] = nil
-            counts[id] = nil
-            inject(all)
+            inject(all, version: version)
         }
     }
 
-    private func inject(_ samples: [String]) {
+    private func inject(_ samples: [String], version: Int) {
         guard let evaluator, !samples.isEmpty else { return }
-        evaluator("window._nativeStatus && window._nativeStatus('ready','Apple Watch — swing received',null);")
+        evaluator("window._nativeWatchEvt && window._nativeWatchEvt('swing','');")
         // feed in slices so no single evaluateJavaScript call gets huge
         var i = 0
         while i < samples.count {
             let part = samples[i..<min(i + 300, samples.count)]
-            evaluator("window._nativeSamples && window._nativeSamples([\(part.joined(separator: ","))]);")
+            evaluator("window._nativeSamples && window._nativeSamples([\(part.joined(separator: ","))],{src:'watch',v:\(version)});")
             i += 300
         }
     }
 
     private func handleEvent(_ msg: [String: Any]) {
         guard let evt = msg["evt"] as? String else { return }
-        DispatchQueue.main.async { [self] in
-            switch evt {
-            case "capturing":
-                let rate = (msg["rate"] as? Int) ?? 200
-                evaluator?("window._nativeStatus && window._nativeStatus('ready','Apple Watch capturing at \(rate) Hz — swing away',null);")
-            case "stopped":
-                evaluator?("window._nativeStatus && window._nativeStatus('disconnected','watch session ended',null);")
-            default: break
-            }
+        switch evt {
+        case "capturing":
+            let rate = (msg["rate"] as? Int) ?? 200
+            event("capturing", "Apple Watch capturing at \(rate) Hz")
+        case "stopped":
+            event("stopped")
+        case "error":
+            event("error", (msg["detail"] as? String) ?? "The watch couldn't start capturing.")
+        default: break
         }
     }
 }
@@ -87,9 +159,11 @@ final class WatchLink: NSObject {
 
 extension WatchLink: WCSessionDelegate {
     func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState,
-                 error: Error?) {}
+                 error: Error?) { report() }
     func sessionDidBecomeInactive(_ session: WCSession) {}
     func sessionDidDeactivate(_ session: WCSession) { session.activate() }
+    func sessionWatchStateDidChange(_ session: WCSession) { report() }
+    func sessionReachabilityDidChange(_ session: WCSession) { report() }
 
     func session(_ session: WCSession, didReceiveMessageData messageData: Data) {
         handle(messageData)

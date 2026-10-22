@@ -1680,7 +1680,7 @@
 const DATA = null;
 // Build stamp, injected by scripts/build_web.py (git sha + date). Shown in the
 // footer / session summary so a bug report can name the exact build.
-const BUILD = "9f22493 · 2026-10-10";
+const BUILD = "3bb81c6 · 2026-10-22";
 for (const id of ["buildStamp", "mBuildStamp"]) {
   const e = document.getElementById(id);
   if (e) e.textContent = BUILD && !BUILD.startsWith("/*") ? "Downrange build " + BUILD : "Downrange · dev";
@@ -2723,8 +2723,33 @@ function noteBall(m, ev, tI){
             dt_ms: td == null ? null : r1((td - tI) * 1000, 2)};   // camera's impact minus the sensor's
   m.ball_obs = ev.P;
 }
+/* Which sensor measured this swing, and at what rate. Every swing carries it
+   so watch-vs-DOT comparisons can be pulled straight from the swings table. */
+function tagSensor(sw, rec){
+  const m = sw.metrics, ss = rec.samples, n = ss.length;
+  const span = n > 1 ? ss[n - 1].t - ss[0].t : 0;
+  m.sample_hz = span > 0 ? Math.round((n - 1) / span) : null;
+  if ((ss[rec.iImpact] || {}).src === "watch"){
+    m.sensor = "apple_watch";
+    m.sensor_frame_v = watchFrameV;
+    if (!Array.isArray(m.notes)) m.notes = [];
+    m.notes.push(watchFrameV >= 2
+      ? "Apple Watch pilot: not yet checked against the DOT or a launch monitor."
+      : "Apple Watch pilot on watch build 1: tempo and speed don't depend on how the watch's axes are labelled, but path, hand path and wrist angles do, and build 1 labels them differently from the DOT. Install the next TestFlight build before reading those.");
+  } else {
+    m.sensor = "dot";
+  }
+}
+/* Impact time on the sensor's clock, with the sub-sample peak: the fraction is
+   of THIS stream's sample spacing (16.7 ms on the DOT, 5 ms on the watch). */
+function impactTime(rec){
+  const ss = rec.samples, i = rec.iImpact, f = rec.imuFrac || 0;
+  const j = f >= 0 ? Math.min(ss.length - 1, i + 1) : Math.max(0, i - 1);
+  const dt = Math.abs(ss[j].t - ss[i].t) || 1 / 60;
+  return ss[i].t + f * dt;
+}
 function ballOnSwing(sw, rec, idx){
-  const tI = rec.samples[rec.iImpact].t + (rec.imuFrac || 0) / 60;
+  const tI = impactTime(rec);
   const ev = clockFit ? ballMatch(tI) : null;
   if (ev) noteBall(sw.metrics, ev, tI);
   ballRecent.push({sw, idx, tI});
@@ -7823,20 +7848,115 @@ const NATIVE_BLE = !!(window.webkit && window.webkit.messageHandlers &&
 let nativeStreaming = false;
 let nativeDevices = [];
 window._nativeStatus = (state, detail, battery) => {
+  // A build-1 shell reports the watch through this DOT channel.
+  if (typeof detail === "string" && (/^Apple Watch/.test(detail) || detail === "watch session ended")){
+    watchEvent(detail === "watch session ended" ? "stopped"
+             : /capturing/.test(detail) ? "capturing" : "swing", detail);
+    return;
+  }
   nativeStreaming = ["scanning", "connected", "ready"].includes(state);
-  setSensorStatus(state, detail || "", battery == null ? undefined : battery);
+  const pickerOpen = !document.getElementById("mPickWrap").hidden;
+  // With the watch as the sensor, the DOT engine's own comings and goings
+  // (e.g. the "disconnected" that follows cancelling its scan) aren't news.
+  if (sensorPref !== "watch" || state === "scanning" || pickerOpen)
+    setSensorStatus(state, detail || "", battery == null ? undefined : battery);
   setConnectButton();
   // the picker only makes sense while scanning; anything else closes it
   if (state !== "scanning") closePicker(false);
 };
-window._nativeSamples = arr => {
+window._nativeSamples = (arr, meta) => {
+  if (!arr || !arr.length) return;
+  // DOT samples carry "mt" (the phone-clock stamp); watch samples never do,
+  // which is how a build-1 shell's watch batches are told apart.
+  const src = (meta && meta.src) || (arr[0].mt != null ? "dot" : "watch");
+  if (src === "watch"){
+    watchLastAt = Date.now();
+    if (sensorPref !== "watch"){
+      if (dotLive()) return;          // the DOT is the sensor right now
+      setSensorPref("watch");         // nothing else streaming: adopt the watch
+    }
+    watchFrameV = (meta && meta.v) || 1;
+  } else {
+    dotLastAt = Date.now();
+    if (sensorPref === "watch") return;   // one sensor feeds the detector at a time
+  }
   if (typeof window._feedSample === "function")
-    for (const s of arr) window._feedSample(s);
+    for (const s of arr){ s.src = src; window._feedSample(s); }
 };
 window._nativeDevices = list => {
   nativeDevices = Array.isArray(list) ? list : [];
   renderPicker();
 };
+
+/* ---------- Apple Watch as the sensor (pilot) ----------
+   The watch app (ios/SwingCoachWatch) captures at 200 Hz and ships each swing
+   as one finished segment (3 s of address + the swing) over WatchConnectivity;
+   the shell injects it through _nativeSamples exactly like the DOT. Two
+   sources must never feed one detector, so one of them is "the sensor":
+   sensorPref, picked in the chooser and remembered. Samples from the other
+   source are dropped.
+   Frame versions: watch build 1 sent CoreMotion's own roll/pitch (about the
+   other axes from the DOT's) and un-negated user acceleration, so path, hand
+   path and wrist angles from it are not comparable; tempo and speed don't
+   depend on either. Build 2 sends DOT-convention frames and says so (v: 2). */
+const SENSOR_KEY = "sc-sensor";
+let sensorPref = (() => {
+  try { return localStorage.getItem(SENSOR_KEY) === "watch" ? "watch" : "dot"; }
+  catch (e) { return "dot"; }
+})();
+function setSensorPref(p){
+  sensorPref = p;
+  try { localStorage.setItem(SENSOR_KEY, p); } catch (e) {}
+  setConnectButton();
+}
+let watchInfo = null;        // {paired, installed, reachable} from a build-2 shell; null = can't tell
+let watchCapturing = false, watchFrameV = 1, watchLastAt = 0, dotLastAt = 0;
+function dotLive(){ return Date.now() - dotLastAt < 5000; }
+function sensorActive(){
+  if (!NATIVE_BLE) return !!bleDevice;
+  return sensorPref === "watch" ? watchCapturing : nativeStreaming;
+}
+window._nativeWatch = info => { watchInfo = info || null; renderPicker(); };
+function watchEvent(evt, detail){
+  if (evt === "capturing"){
+    watchCapturing = true;
+    if (sensorPref !== "watch" && !dotLive()) setSensorPref("watch");
+    if (sensorPref === "watch")
+      setSensorStatus("ready", (detail || "Apple Watch capturing") + "");
+  } else if (evt === "stopped"){
+    watchCapturing = false;
+    if (sensorPref === "watch")
+      setSensorStatus("disconnected", "Watch session ended. Tap Connect sensor to start it again.");
+  } else if (evt === "error"){
+    watchCapturing = false;
+    if (sensorPref === "watch")
+      setSensorStatus("error", detail || "The watch couldn't start capturing.");
+  } else if (evt === "swing"){
+    watchCapturing = true;   // a swing arrived, so it is capturing whatever we heard before
+    if (sensorPref === "watch" && STATUS.state !== "ready")
+      setSensorStatus("ready", "Apple Watch capturing");
+  }
+  setConnectButton();
+}
+window._nativeWatchEvt = watchEvent;
+function pickWatch(){
+  closePicker(true);        // stops the DOT scan
+  setSensorPref("watch");
+  if (watchInfo && watchInfo.installed === false){
+    setSensorStatus("error", "Downrange isn't on your watch yet. On this iPhone open the Watch app, scroll to Available Apps and tap Install next to Downrange.");
+    return;
+  }
+  if (watchInfo){           // a build-2 shell can launch the watch app itself
+    setSensorStatus("connected", "Starting Downrange on your watch…");
+    window.webkit.messageHandlers.swingcoach.postMessage({cmd: "watchStart"});
+  } else {
+    setSensorStatus("connected", "Open Downrange on your watch and tap Start session.");
+  }
+}
+function watchStop(){
+  if (watchInfo) window.webkit.messageHandlers.swingcoach.postMessage({cmd: "watchStop"});
+  else toast("Tap Stop on the watch to end the session");
+}
 function openPicker(){
   nativeDevices = [];
   document.getElementById("mPickOther").hidden = false;
@@ -7862,6 +7982,18 @@ function renderPicker(){
     : "Scanning for Movella DOTs — make sure the sensor is on…";
   const host = document.getElementById("mPickList");
   host.textContent = "";
+  if (!(watchInfo && watchInfo.paired === false)){
+    const b = document.createElement("button");
+    b.className = "mpick-item";
+    const name = document.createElement("span");
+    name.textContent = "Apple Watch";
+    const sub = document.createElement("small");
+    sub.textContent = watchInfo && watchInfo.installed === false ? "app not installed"
+                    : sensorPref === "watch" ? "pilot · last used" : "pilot · Series 8+";
+    b.append(name, sub);
+    b.addEventListener("click", pickWatch);
+    host.appendChild(b);
+  }
   for (const d of nativeDevices){
     const b = document.createElement("button");
     b.className = "mpick-item";
@@ -7872,6 +8004,8 @@ function renderPicker(){
     b.append(name, sig);
     b.addEventListener("click", () => {
       wrap.hidden = true;
+      if (watchCapturing) watchStop();
+      setSensorPref("dot");
       window.webkit.messageHandlers.swingcoach.postMessage({cmd: "pick", id: d.id});
     });
     host.appendChild(b);
@@ -7950,8 +8084,9 @@ async function connectSensor(onSample){
 function setConnectButton(){
   const btn = document.getElementById("connectBtn");
   btn.hidden = false;
-  const active = NATIVE_BLE ? nativeStreaming : !!bleDevice;
-  btn.textContent = active ? "Disconnect sensor" : "Connect sensor";
+  const active = sensorActive();
+  btn.textContent = !active ? "Connect sensor"
+    : NATIVE_BLE && sensorPref === "watch" ? "Stop watch session" : "Disconnect sensor";
   document.getElementById("csvBtn").hidden = rawLog.length === 0;
 }
 
@@ -7968,6 +8103,7 @@ function initBleMode(){
     return;
   }
   setSensorStatus("idle", "");
+  if (NATIVE_BLE) window.webkit.messageHandlers.swingcoach.postMessage({cmd: "watchQuery"});
   renderAll();
   const det = new SwingDetector();
   const puttDet = new StrokeDetector(PUTT), chipDet = new StrokeDetector(CHIP);
@@ -8015,7 +8151,20 @@ function initBleMode(){
       return;   // drills don't feed the full-swing pipeline
     }
     const rec = det.feed(s);
-    if (rec){
+    if (rec) onSwingRec(rec);
+  };
+  // A watch swing arrives as one finished segment and then nothing until the
+  // next swing, so the detector may never see its "0.6 s quiet" ending (a held
+  // finish still moves faster than that). Close the swing once the segment
+  // has clearly ended rather than reporting it when the next one lands.
+  setInterval(() => {
+    if (sensorPref !== "watch" || drillMode || !det.inSwing) return;
+    if (Date.now() - watchLastAt < 1500) return;
+    const rec = det._finalize();
+    if (rec) onSwingRec(rec);
+  }, 500);
+  function onSwingRec(rec){
+    {
       // The microphone gets the last word on when impact happened; everything
       // below reads the swing at that instant instead of the nearest 60 Hz
       // sample. See "The strike channel" above for why this is worth doing.
@@ -8028,6 +8177,7 @@ function initBleMode(){
       // test 6 of 8 silences were real swings, so a cue would be wrong more
       // often than right.
       sw.club = currentClubTag();
+      tagSensor(sw, rec);
       ballOnSwing(sw, rec, swings.length);     // the ball camera's reading, if there is one
       const onCourse = uiMode === "round" && round && !round.endedAt;
       if (onCourse) sw.metrics.round_ctx = shotContext();   // rides along in swings.metrics
@@ -8038,12 +8188,14 @@ function initBleMode(){
         addShot(sw, swings.length - 1, rec.samples[rec.iImpact].ep || Date.now());
       renderAll();
     }
-  };
+  }
   window._feedSample = onSample;  // test hook
   const btn = document.getElementById("connectBtn");
   btn.addEventListener("click", async () => {
     if (NATIVE_BLE){
-      if (nativeStreaming){
+      if (sensorPref === "watch" && watchCapturing){
+        watchStop();
+      } else if (sensorPref !== "watch" && nativeStreaming){
         window.webkit.messageHandlers.swingcoach.postMessage({cmd: "disconnect"});
       } else {
         openPicker();   // fills in as Swift reports discovered DOTs
@@ -8663,6 +8815,7 @@ function updateBadge(){
   for (const c of ui.cls.split(" ")) if (c) b.classList.add(c);
   b.textContent = "";
   let txt = ui.label;
+  if (STATUS.state === "ready" && NATIVE_BLE && sensorPref === "watch") txt += " · Apple Watch (pilot)";
   if (swings.length && (STATUS.state === "ready"))
     txt += ` · ${swings.length} swing${swings.length>1?"s":""}`;
   b.append(txt);
@@ -8745,7 +8898,7 @@ function renderAll(){
   document.getElementById("boards").hidden = !has;
   updateBadge();
   document.getElementById("sessionMeta").textContent =
-    has ? `${swings.length} swing${swings.length===1?"":"s"} · 60 Hz stream · ${clubLabel()}` : "";
+    has ? `${swings.length} swing${swings.length===1?"":"s"} · ${sensorPref === "watch" ? "Apple Watch (pilot)" : "60 Hz stream"} · ${clubLabel()}` : "";
   if (!has) return;
   if (selected >= swings.length) selected = swings.length - 1;
   tiles(); tempoChart(); speedChart(); simChart(); varGrid(); chips(); renderDetail();
@@ -9018,8 +9171,7 @@ function initMobile(){
   el("mSheetClose").addEventListener("click", () => { el("mSheet").hidden = true; });
   el("mSensorBtn").addEventListener("click", () => {
     el("mSheet").hidden = true;
-    const active = NATIVE_BLE ? nativeStreaming : !!bleDevice;
-    if (active){ toast("Sensor is already connected"); return; }
+    if (sensorActive()){ toast("Sensor is already connected"); return; }
     document.getElementById("connectBtn").click();   // native: opens the picker
   });
   el("mUndoBtn").addEventListener("click", () => { el("mSheet").hidden = true; undoShot(); });
@@ -9296,7 +9448,7 @@ function renderMobile(){
   const dot = el("mDot");
   dot.className = "mdot" + (ui.cls.includes("err") ? " err" : ui.cls.includes("ok") && !battLow() ? " ok" : "");
   el("mStatusTxt").textContent =
-    (STATUS.state === "ready" ? "Listening" : ui.label) + battTxt();
+    (STATUS.state === "ready" ? (sensorPref === "watch" ? "Listening · Watch" : "Listening") : ui.label) + battTxt();
 
   if (mScreen === "range") renderMRange();
   else if (mScreen === "round") renderMRound();
@@ -9414,7 +9566,9 @@ function renderMRange(){
     el("mEmptyTitle").textContent = connected ? "Ready when you are"
       : failed ? "Couldn't connect" : "Connect your sensor";
     el("mEmptySub").textContent = connected
-      ? "Listening for swings — your first tempo lands right here."
+      ? (sensorPref === "watch" && STATUS.state !== "ready" ? STATUS.detail
+        : sensorPref === "watch" ? "Swing away. Each swing reaches the phone a second or two after you finish."
+        : "Listening for swings — your first tempo lands right here.")
       : failed ? STATUS.detail   // actionable failure copy from the connect handler
       : "Strap the DOT to your lead wrist, pick your club up top, and connect to see tempo, path and club speed live.";
     el("mRail").textContent = "";

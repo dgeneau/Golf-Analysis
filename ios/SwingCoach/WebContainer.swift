@@ -80,6 +80,11 @@ struct WebContainer: UIViewRepresentable {
             case "micOff": SwingAudio.shared.stop()
             case "ballCamSetup": BallCam.shared.openSetup()
             case "ballCamOff": BallCam.shared.stop()
+            case "watchQuery": WatchLink.shared.report()
+            case "watchStart":
+                WatchLink.shared.startSession()
+                LocationTrail.shared.start()   // round mode still wants the GPS trail
+            case "watchStop": WatchLink.shared.stopSession()
             case "disconnect":
                 ble.disconnect()
                 LocationTrail.shared.stop()

@@ -17,6 +17,10 @@ import WatchKit
 /// Detection here is deliberately crude (gyro burst → quiet → cut segment);
 /// the real segmentation/metrics run in the shared pipeline on the phone.
 final class WatchMotionManager: NSObject, ObservableObject {
+    /// One instance: the app's UI and the delegate that the phone's
+    /// startWatchApp wakes both drive the same capture.
+    static let shared = WatchMotionManager()
+
     enum State { case idle, starting, capturing, unsupported, error }
 
     @Published var state: State = .idle
@@ -36,18 +40,26 @@ final class WatchMotionManager: NSObject, ObservableObject {
     private var buf: [S] = []
     private let bufMax = 2400
 
-    // burst segmentation (thresholds mirror the pipeline's detector)
-    private let BURST_DPS = 450.0     // gyro magnitude that marks a swing
-    private let LOUD_DPS = 200.0      // still "in the swing" above this
-    private let QUIET_S = 0.7         // this long below LOUD ends the swing
-    private let PRE_S = 3.0           // context before the burst (address!)
-    private let MAX_SWING_S = 4.5     // hard cap on one swing's duration
+    // Burst segmentation. The phone's detector (P in dashboard.html) only ends
+    // a swing after 0.6 s below 40 deg/s, capped 6 s after the burst; the
+    // segment must contain that ending, so these match it (with margin).
+    private let BURST_DPS = 450.0     // P.SWING_GYRO
+    private let LOUD_DPS = 40.0       // P.QUIET_GYRO
+    private let QUIET_S = 0.75        // P.QUIET_TIME 0.6 + margin
+    private let PRE_S = 3.0           // P.PRE_BUFFER: address context
+    private let MAX_SWING_S = 6.2     // P.MAX_SWING_WINDOW 6.0 + margin
     private var burstT: Double?
     private var lastLoudT = 0.0
     private var cooldownUntil = 0.0
+    private var lastShippedT = -Double.infinity
     private var swingId: UInt32 = 0
 
-    override init() {
+    // Frame conventions (see feed): which way CoreMotion's quaternion turns,
+    // decided from gravity, and whether the crown points at the elbow.
+    private var qVotes = 0
+    private var crownTowardHand = true
+
+    private override init() {
         super.init()
         if WCSession.isSupported() {
             WCSession.default.delegate = self
@@ -67,6 +79,12 @@ final class WatchMotionManager: NSObject, ObservableObject {
     }
 
     private func beginCapture() {
+        // The DOT's +x runs toward the hand. The watch's +x points at the
+        // crown, which is toward the hand when the crown is on the hand side
+        // (left wrist + crown right, the default, or right wrist + crown left).
+        let dev = WKInterfaceDevice.current()
+        crownTowardHand = (dev.wristLocation == .left) == (dev.crownOrientation == .right)
+        qVotes = 0
         // A workout session keeps the app running with the wrist down and is
         // required for batched (200 Hz) sensor delivery.
         let cfg = HKWorkoutConfiguration()
@@ -78,6 +96,7 @@ final class WatchMotionManager: NSObject, ObservableObject {
         } catch {
             state = .error
             detail = "couldn't start a workout session: \(error.localizedDescription)"
+            sendEvent("error", extra: ["detail": "The watch couldn't start a workout session: \(error.localizedDescription)"])
             return
         }
         buf.removeAll(keepingCapacity: true)
@@ -89,6 +108,7 @@ final class WatchMotionManager: NSObject, ObservableObject {
                     DispatchQueue.main.async {
                         self?.state = .error
                         self?.detail = "sensor stream ended: \(error.localizedDescription)"
+                        self?.sendEvent("error", extra: ["detail": "The watch's sensor stream ended: \(error.localizedDescription)"])
                     }
                     return
                 }
@@ -107,6 +127,7 @@ final class WatchMotionManager: NSObject, ObservableObject {
         } else {
             state = .unsupported
             detail = "this watch doesn't expose motion data"
+            sendEvent("error", extra: ["detail": "This watch doesn't expose motion data."])
             workout?.end()
             workout = nil
             return
@@ -124,27 +145,60 @@ final class WatchMotionManager: NSObject, ObservableObject {
         sendEvent("stopped")
     }
 
-    // MARK: sample conversion (device frame → the pipeline's earth frame)
+    // MARK: sample conversion (watch frame → the DOT's conventions)
+    //
+    // The pipeline was built on the DOT, so a watch sample has to mean what a
+    // DOT sample means:
+    // - roll/pitch/yaw: ZYX Euler (roll about +x, pitch about +y, yaw about
+    //   +z, z up). CoreMotion's own attitude.roll is about y and .pitch about
+    //   x — the reverse — so Euler is recomputed from the quaternion.
+    // - +x along the forearm toward the hand (the forearm direction the hand
+    //   path is drawn from).
+    // - acceleration: gravity-free, earth frame, m/s², the way the body
+    //   actually accelerated. CoreMotion reports acceleration with the
+    //   opposite sign (flat, face up, it reads gravity as z = -1 g, where a
+    //   physical accelerometer reads +1 g), so userAcceleration is negated.
+    // Build 1 shipped CoreMotion's values as-is; frames from here on are
+    // version 2 ("SWG2") so old and new data never get mixed up.
 
     private func feed(_ dm: CMDeviceMotion) {
-        // Rotate user (gravity-removed) acceleration into the reference frame
-        // using the attitude quaternion, then convert g → m/s² to match the
-        // DOT's free acceleration. If real-world paths ever look dynamically
-        // skewed (not just a constant rotation), invert this rotation.
-        let q = dm.attitude.quaternion
-        let (ax, ay, az) = Self.rotate(q,
-                                       dm.userAcceleration.x * 9.80665,
-                                       dm.userAcceleration.y * 9.80665,
-                                       dm.userAcceleration.z * 9.80665)
+        var q = dm.attitude.quaternion
+        // CoreMotion doesn't spell out which way its quaternion turns. Gravity
+        // settles it: device-frame gravity turned into the reference frame
+        // must point straight down. Vote on samples where the two readings
+        // disagree (any tilted moment); flat ones can't tell them apart.
+        let g = dm.gravity
+        let fwd = Self.rotate(q, g.x, g.y, g.z).2
+        let inv = Self.rotate(CMQuaternion(x: -q.x, y: -q.y, z: -q.z, w: q.w), g.x, g.y, g.z).2
+        if abs(fwd - inv) > 0.3 { qVotes += fwd < inv ? 1 : -1 }
+        if qVotes < 0 { q = CMQuaternion(x: -q.x, y: -q.y, z: -q.z, w: q.w) }
+
+        var bx = dm.userAcceleration.x, by = dm.userAcceleration.y
+        let bz = dm.userAcceleration.z
+        var wx = dm.rotationRate.x, wy = dm.rotationRate.y
+        let wz = dm.rotationRate.z
+        if !crownTowardHand {
+            // Turn the body frame 180° about z so +x points at the hand:
+            // vectors (x, y, z) → (-x, -y, z), quaternion q ⊗ (0, 0, 0, 1).
+            bx = -bx; by = -by; wx = -wx; wy = -wy
+            q = CMQuaternion(x: q.y, y: -q.x, z: q.w, w: -q.z)
+        }
+        let k = -9.80665   // g → m/s², and CoreMotion's sign → physical
+        let (ax, ay, az) = Self.rotate(q, bx * k, by * k, bz * k)
+
+        // ZYX Euler from a body→reference quaternion (the DOT's convention)
+        let (qw, qx, qy, qz) = (q.w, q.x, q.y, q.z)
+        let roll = atan2(2 * (qw * qx + qy * qz), 1 - 2 * (qx * qx + qy * qy))
+        let pitch = asin(max(-1, min(1, 2 * (qw * qy - qz * qx))))
+        let yaw = atan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))
+
         let d = 180.0 / Double.pi
         let s = S(t: dm.timestamp,
-                  roll: dm.attitude.roll * d,
-                  pitch: dm.attitude.pitch * d,
-                  yaw: dm.attitude.yaw * d,
+                  roll: roll * d, pitch: pitch * d, yaw: yaw * d,
                   ax: ax, ay: ay, az: az,
-                  gx: dm.rotationRate.x * d,   // body frame, deg/s — same as DOT
-                  gy: dm.rotationRate.y * d,
-                  gz: dm.rotationRate.z * d)
+                  gx: wx * d,   // body frame, deg/s — same as DOT
+                  gy: wy * d,
+                  gz: wz * d)
         buf.append(s)
         if buf.count > bufMax { buf.removeFirst(buf.count - bufMax) }
         detect(s)
@@ -175,8 +229,10 @@ final class WatchMotionManager: NSObject, ObservableObject {
         }
         if gmag > LOUD_DPS { lastLoudT = s.t }
         if s.t - lastLoudT > QUIET_S || s.t - burstT! > MAX_SWING_S {
-            let from = burstT! - PRE_S
+            // never resend samples the previous swing already carried
+            let from = max(burstT! - PRE_S, lastShippedT + 1e-6)
             let seg = buf.filter { $0.t >= from }
+            if let last = seg.last { lastShippedT = last.t }
             burstT = nil
             cooldownUntil = s.t + 0.5
             ship(seg)
@@ -201,7 +257,7 @@ final class WatchMotionManager: NSObject, ObservableObject {
         }
         for (idx, part) in chunks.enumerated() {
             var d = Data(capacity: 24 + part.count * 40)
-            d.appendLE(UInt32(0x5357_4731))
+            d.appendLE(UInt32(0x5357_4732))   // "SWG2": DOT-convention frames
             d.appendLE(swingId)
             d.appendLE(UInt16(idx))
             d.appendLE(UInt16(chunks.count))
@@ -249,6 +305,24 @@ final class WatchMotionManager: NSObject, ObservableObject {
 extension WatchMotionManager: WCSessionDelegate {
     func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState,
                  error: Error?) {}
+
+    // The phone's "Stop watch session" button
+    func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
+        command(message)
+    }
+    func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
+        command(userInfo)
+    }
+    private func command(_ msg: [String: Any]) {
+        guard let cmd = msg["cmd"] as? String else { return }
+        DispatchQueue.main.async {
+            switch cmd {
+            case "stop": if self.state == .capturing || self.state == .starting { self.stop() }
+            case "start": self.start()
+            default: break
+            }
+        }
+    }
 }
 
 // MARK: - little-endian append helpers
