@@ -187,9 +187,9 @@ private struct SwingPage: View {
                     row("Back · down", s.back.flatMap { b in s.down.map { String(format: "%.2f · %.2f s", b, $0) } },
                         avg: nil)
                     row("Plane", s.plane.map { String(format: "%.0f°", $0) },
-                        avg: s.source == "watch" ? round.average { $0.planeTilt }.map { String(format: "avg %.0f°", $0) } : nil)
+                        avg: s.source == "watch" ? round.average({ $0.planeTilt }).map({ String(format: "avg %.0f°", $0) }) : nil)
                     row("Turn", s.turn.map { String(format: "%.0f°", $0) },
-                        avg: s.source == "watch" ? round.average { $0.turn }.map { String(format: "avg %.0f°", $0) } : nil)
+                        avg: s.source == "watch" ? round.average({ $0.turn }).map({ String(format: "avg %.0f°", $0) }) : nil)
                     row("Wrist speed", s.peakDps.map { String(format: "%.0f °/s", $0) }, avg: nil)
                     Text(s.source == "watch" ? "Measured on the watch · pilot" : "From the phone · \(s.source)")
                         .font(.system(size: 10)).foregroundStyle(.secondary)

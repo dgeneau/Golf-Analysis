@@ -98,7 +98,7 @@ final class RoundModel: NSObject, ObservableObject {
             phoneClubSeen = pc
             club = pc
         }
-        if let l = o["last"] as? [String: Any], let n = num(l["n"]).map { Int($0) }, n != phoneLastSeen {
+        if let l = o["last"] as? [String: Any], let n = int(l["n"]), n != phoneLastSeen {
             phoneLastSeen = n
             last = LastSwing(source: (l["sensor"] as? String) == "apple_watch" ? "phone · watch data" : "phone",
                              club: l["club"] as? String, tempo: num(l["tempo"]), back: num(l["back"]),
@@ -120,12 +120,12 @@ final class RoundModel: NSObject, ObservableObject {
             }
             var hs: [Int: Hole] = [:]
             for h in r["holes"] as? [[String: Any]] ?? [] {
-                guard let n = num(h["n"]).map { Int($0) } else { continue }
-                hs[n] = Hole(n: n, par: num(h["par"]).map { Int($0) }, tee: coord(h["tee"]),
-                             g: num(h["g"]).map { Int($0) })
+                guard let n = int(h["n"]) else { continue }
+                hs[n] = Hole(n: n, par: int(h["par"]), tee: coord(h["tee"]),
+                             g: int(h["g"]))
             }
             holes = hs
-            if let ph = num(r["hole"]).map { Int($0) }, let pat = num(r["holeAt"]), pat > holeAt {
+            if let ph = int(r["hole"]), let pat = num(r["holeAt"]), pat > holeAt {
                 hole = ph
                 holeAt = pat
             }
@@ -138,7 +138,7 @@ final class RoundModel: NSObject, ObservableObject {
                 let at = num(v["at"]) ?? 0
                 if at > hc.at {
                     hc.putts = Int(num(v["putts"]) ?? 0)
-                    hc.score = num(v["score"]).map { Int($0) }
+                    hc.score = int(v["score"])
                     hc.at = at
                 }
                 card[n] = hc
@@ -346,6 +346,7 @@ final class RoundModel: NSObject, ObservableObject {
     }
 
     private func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue }
+    private func int(_ v: Any?) -> Int? { num(v).map({ Int($0) }) }
     private func coord(_ v: Any?) -> Coord? {
         guard let a = v as? [Any], a.count >= 2, let la = num(a[0]), let lo = num(a[1]) else { return nil }
         return (la, lo)
