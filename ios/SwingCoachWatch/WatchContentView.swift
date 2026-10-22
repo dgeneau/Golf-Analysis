@@ -14,6 +14,8 @@ struct WatchContentView: View {
                 HolePage(picking: $picking)
                 ScorePage()
                 CardPage()
+            } else {
+                StartRoundPage()
             }
             SwingPage(picking: $picking)
             SessionPage()
@@ -118,10 +120,41 @@ private struct ScorePage: View {
     }
 }
 
+// MARK: - Start a round from the watch (course library from the phone)
+
+private struct StartRoundPage: View {
+    @ObservedObject var round = RoundModel.shared
+
+    var body: some View {
+        List {
+            Section {
+                if round.library.isEmpty {
+                    Text("Load a course on your phone once and it appears here, ready to play without the phone.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                ForEach(round.sortedLibrary) { e in
+                    Button { round.startRound(e.id) } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(e.name).font(.system(size: 15, weight: .semibold)).lineLimit(2)
+                            Text(e.have ? (round.distanceText(e) ?? "Tap to start") : "Syncing from phone…")
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(!e.have)
+                }
+            } header: {
+                Text("Start a round")
+            }
+        }
+        .onAppear { round.locateOnce() }
+    }
+}
+
 // MARK: - Card: the round so far
 
 private struct CardPage: View {
     @ObservedObject var round = RoundModel.shared
+    @State private var confirmEnd = false
 
     var body: some View {
         ScrollView {
@@ -151,8 +184,16 @@ private struct CardPage: View {
                     }
                     .font(.system(size: 13))
                 }
+                Button(role: .destructive) { confirmEnd = true } label: {
+                    Text("End round").frame(maxWidth: .infinity)
+                }
+                .padding(.top, 6)
             }
             .padding(.horizontal, 4)
+        }
+        .confirmationDialog("End this round?", isPresented: $confirmEnd) {
+            Button("End round", role: .destructive) { round.endRound() }
+            Button("Keep playing", role: .cancel) {}
         }
     }
 }

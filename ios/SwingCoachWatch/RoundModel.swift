@@ -41,6 +41,7 @@ final class RoundModel: NSObject, ObservableObject {
         let implausible: Bool
     }
     struct FMB { let front, middle, back: Double }
+    struct CourseEntry: Identifiable { let id: String; let name: String; let c: Coord?; let have: Bool }
 
     // from the phone
     @Published private(set) var active = false
@@ -53,6 +54,14 @@ final class RoundModel: NSObject, ObservableObject {
     private var roundId: Double = 0
     private var phoneClubSeen: String?
     private var phoneLastSeen = 0
+
+    // The course library: courses the phone has loaded. Geometry for each
+    // arrives once (asked for with needCourses) and is kept on the watch, so a
+    // round can be started here with the phone asleep in the bag.
+    @Published private(set) var library: [CourseEntry] = []
+    private var stored: [String: [String: Any]] = [:]   // id → geometry, as watchCourse() builds it
+    private var askedFor: Set<String> = []
+    private var courseId: String?
 
     // the watch's own state (persisted)
     @Published private(set) var hole = 1
@@ -72,7 +81,9 @@ final class RoundModel: NSObject, ObservableObject {
         loc.delegate = self
         loc.desiredAccuracy = kCLLocationAccuracyBest
         loc.distanceFilter = 2
+        loadStore()
         restore()
+        if active { startGPS() }
     }
 
     // MARK: phone → watch
@@ -105,46 +116,59 @@ final class RoundModel: NSObject, ObservableObject {
                              down: num(l["down"]), plane: num(l["plane"]), turn: num(l["turn"]),
                              peakDps: nil, implausible: (l["implausible"] as? Bool) ?? false)
         }
+        if let lib = o["courses"] as? [[String: Any]] {
+            var seen: [CourseEntry] = []
+            for e in lib {
+                guard let id = e["id"] as? String else { continue }
+                seen.append(CourseEntry(id: id, name: e["name"] as? String ?? "Course",
+                                        c: coord(e["c"]), have: stored[id] != nil))
+            }
+            library = seen
+            let missing = seen.filter { !$0.have && !askedFor.contains($0.id) }.map { $0.id }
+            if !missing.isEmpty {
+                askedFor.formUnion(missing)
+                send(["cmd": "needCourses", "ids": missing])
+            }
+        }
         if let r = o["round"] as? [String: Any] {
             let id = num(r["id"]) ?? 0
-            if id != roundId {            // a new round: start the card fresh
-                roundId = id
-                card = [:]
-                hole = 1
-                holeAt = 0
-            }
-            courseName = r["course"] as? String
-            greens = (r["greens"] as? [[String: Any]] ?? []).compactMap { (g: [String: Any]) -> Green? in
-                guard let c = coord(g["c"]) else { return nil }
-                return Green(c: c, p: (g["p"] as? [Any] ?? []).compactMap { self.coord($0) })
-            }
-            var hs: [Int: Hole] = [:]
-            for h in r["holes"] as? [[String: Any]] ?? [] {
-                guard let n = int(h["n"]) else { continue }
-                hs[n] = Hole(n: n, par: int(h["par"]), tee: coord(h["tee"]),
-                             g: int(h["g"]))
-            }
-            holes = hs
-            if let ph = int(r["hole"]), let pat = num(r["holeAt"]), pat > holeAt {
-                hole = ph
-                holeAt = pat
-            }
-            for (k, v) in r["card"] as? [String: [String: Any]] ?? [:] {
-                guard let n = Int(k) else { continue }
-                var hc = card[n] ?? HoleCard()
-                hc.phoneShots = Int(num(v["shots"]) ?? 0)
-                hc.pen = Int(num(v["pen"]) ?? 0)
-                if let p = num(v["par"]) { hc.par = Int(p) }
-                let at = num(v["at"]) ?? 0
-                if at > hc.at {
-                    hc.putts = Int(num(v["putts"]) ?? 0)
-                    hc.score = int(v["score"])
-                    hc.at = at
+            // A round started here that the phone hasn't heard about yet is
+            // newer than whatever the phone still shows: keep ours.
+            let phoneBehind = active && id < roundId
+            if !phoneBehind {
+                if id != roundId {            // a new round: start the card fresh
+                    roundId = id
+                    card = [:]
+                    hole = 1
+                    holeAt = 0
                 }
-                card[n] = hc
+                courseName = r["course"] as? String
+                courseId = r["cid"] as? String
+                loadGeometry(r)
+                saveGeometry(r)
+                if let ph = int(r["hole"]), let pat = num(r["holeAt"]), pat > holeAt {
+                    hole = ph
+                    holeAt = pat
+                }
+                for (k, v) in r["card"] as? [String: [String: Any]] ?? [:] {
+                    guard let n = Int(k) else { continue }
+                    var hc = card[n] ?? HoleCard()
+                    hc.phoneShots = Int(num(v["shots"]) ?? 0)
+                    hc.pen = Int(num(v["pen"]) ?? 0)
+                    if let p = num(v["par"]) { hc.par = Int(p) }
+                    let at = num(v["at"]) ?? 0
+                    if at > hc.at {
+                        hc.putts = Int(num(v["putts"]) ?? 0)
+                        hc.score = int(v["score"])
+                        hc.at = at
+                    }
+                    card[n] = hc
+                }
+                if !active { active = true; startGPS() }
             }
-            if !active { active = true; startGPS() }
-        } else if active {
+        } else if active, let ended = num(o["ended"]), ended == roundId {
+            // The phone ended this round. (No round at all just means the
+            // phone hasn't caught up with one started here.)
             active = false
             stopGPS()
         }
@@ -244,6 +268,85 @@ final class RoundModel: NSObject, ObservableObject {
         send(["cmd": "hole", "n": n, "at": holeAt])
     }
 
+    // MARK: starting and ending a round on the watch
+
+    func startRound(_ id: String) {
+        guard let geo = stored[id] else { return }
+        roundId = (Date().timeIntervalSince1970 * 1000).rounded()
+        courseId = id
+        courseName = geo["name"] as? String
+        loadGeometry(geo)
+        saveGeometry(geo)
+        card = [:]
+        // Start on the hole whose tee you're standing on, else hole 1.
+        var startHole = 1
+        if let h = here, h.horizontalAccuracy <= 50 {
+            var best: (n: Int, d: Double)? = nil
+            for x in holes.values {
+                guard let tee = x.tee else { continue }
+                let d = dist(h.coordinate, tee)
+                if best == nil || d < best!.d { best = (x.n, d) }
+            }
+            if let best, best.d < 80 { startHole = best.n }
+        }
+        hole = startHole
+        holeAt = roundId
+        card[hole] = HoleCard()
+        active = true
+        startGPS()
+        persist()
+        send(["cmd": "startRound", "id": roundId, "course": id, "hole": hole])
+        WatchMotionManager.shared.start()
+    }
+
+    func endRound() {
+        guard active else { return }
+        if var c = card[hole], c.score == nil, shown(hole) > 0 {   // confirm the hole in play
+            c.score = shown(hole)
+            edit(hole, c)
+        }
+        active = false
+        stopGPS()
+        persist()
+        send(["cmd": "endRound", "id": roundId])
+        WatchMotionManager.shared.stop()
+    }
+
+    /// For the course list: one fix, so it can sort by distance.
+    func locateOnce() {
+        if loc.authorizationStatus == .notDetermined { loc.requestWhenInUseAuthorization() }
+        if !active { loc.requestLocation() }
+    }
+
+    func distanceText(_ e: CourseEntry) -> String? {
+        guard let h = here, let c = e.c else { return nil }
+        let m = dist(h.coordinate, c)
+        if m < 1500 { return "here" }
+        return unit == "m" ? String(format: "%.0f km", m / 1000) : String(format: "%.0f mi", m / 1609.34)
+    }
+
+    var sortedLibrary: [CourseEntry] {
+        guard let h = here else { return library }
+        func away(_ e: CourseEntry) -> Double {
+            guard let c = e.c else { return .infinity }
+            return dist(h.coordinate, c)
+        }
+        return library.sorted { away($0) < away($1) }
+    }
+
+    /// A course's geometry from the phone (transferUserInfo "course").
+    func storeCourse(json: String) {
+        guard let data = json.data(using: .utf8),
+              let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = o["id"] as? String else { return }
+        DispatchQueue.main.async {
+            self.stored[id] = o
+            self.askedFor.remove(id)
+            self.library = self.library.map { CourseEntry(id: $0.id, name: $0.name, c: $0.c, have: self.stored[$0.id] != nil) }
+            self.saveStore()
+        }
+    }
+
     // MARK: club
 
     func setClub(_ id: String) {
@@ -310,12 +413,46 @@ final class RoundModel: NSObject, ObservableObject {
 
     /// checkAutoHole() in the JS: standing on the next hole's tee moves you there.
     private func checkAutoHole(_ l: CLLocation) {
-        guard l.horizontalAccuracy <= 25, shown(hole) > 0 else { return }
+        guard active, l.horizontalAccuracy <= 25, shown(hole) > 0 else { return }
         var next = hole + 1
         if next > 18 { next = shown(1) == 0 ? 1 : 99 }
         guard next <= 18, let tee = holes[next]?.tee, dist(l.coordinate, tee) < 35 else { return }
         goTo(next)
         WKInterfaceDevice.current().play(.notification)
+    }
+
+    // MARK: geometry
+
+    private func loadGeometry(_ r: [String: Any]) {
+        greens = (r["greens"] as? [[String: Any]] ?? []).compactMap { (g: [String: Any]) -> Green? in
+            guard let c = coord(g["c"]) else { return nil }
+            return Green(c: c, p: (g["p"] as? [Any] ?? []).compactMap { self.coord($0) })
+        }
+        var hs: [Int: Hole] = [:]
+        for h in r["holes"] as? [[String: Any]] ?? [] {
+            guard let n = int(h["n"]) else { continue }
+            hs[n] = Hole(n: n, par: int(h["par"]), tee: coord(h["tee"]), g: int(h["g"]))
+        }
+        holes = hs
+    }
+    private func saveGeometry(_ r: [String: Any]) {
+        let keep: [String: Any] = ["greens": r["greens"] ?? [Any](), "holes": r["holes"] ?? [Any]()]
+        if let d = try? JSONSerialization.data(withJSONObject: keep) { store.set(d, forKey: "rc.geo") }
+    }
+
+    private var storeURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("courses.json")
+    }
+    private func loadStore() {
+        if let d = try? Data(contentsOf: storeURL),
+           let o = try? JSONSerialization.jsonObject(with: d) as? [String: [String: Any]] { stored = o }
+    }
+    private func saveStore() {
+        // keep the 8 most recently listed by the phone, plus the one in play
+        let keepIds = Set(library.prefix(8).map { $0.id } + [courseId].compactMap { $0 })
+        stored = stored.filter { keepIds.contains($0.key) }
+        if let d = try? JSONSerialization.data(withJSONObject: stored) { try? d.write(to: storeURL) }
     }
 
     // MARK: plumbing
@@ -333,6 +470,9 @@ final class RoundModel: NSObject, ObservableObject {
         store.set(holeAt, forKey: "rc.holeAt")
         store.set(club, forKey: "rc.club")
         store.set(roundId, forKey: "rc.roundId")
+        store.set(active, forKey: "rc.active")
+        store.set(courseId, forKey: "rc.courseId")
+        store.set(courseName, forKey: "rc.courseName")
     }
     private func restore() {
         if let d = store.data(forKey: "rc.card"),
@@ -343,6 +483,13 @@ final class RoundModel: NSObject, ObservableObject {
         holeAt = store.double(forKey: "rc.holeAt")
         club = store.string(forKey: "rc.club") ?? "driver"
         roundId = store.double(forKey: "rc.roundId")
+        courseId = store.string(forKey: "rc.courseId")
+        courseName = store.string(forKey: "rc.courseName")
+        if store.bool(forKey: "rc.active"), let d = store.data(forKey: "rc.geo"),
+           let g = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            loadGeometry(g)
+            active = true          // a round in progress survives the app relaunching
+        }
     }
 
     private func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue }

@@ -334,6 +334,10 @@ extension WatchMotionManager: WCSessionDelegate {
         command(message)
     }
     func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
+        if let course = userInfo["course"] as? String {   // course library, from the phone
+            RoundModel.shared.storeCourse(json: course)
+            return
+        }
         command(userInfo)
     }
     private func command(_ msg: [String: Any]) {

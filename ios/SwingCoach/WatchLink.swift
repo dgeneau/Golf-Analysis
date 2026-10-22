@@ -62,6 +62,16 @@ final class WatchLink: NSObject {
         for code in q { evaluator(code) }
     }
 
+    /// One course's geometry for the watch's course library (asked for by
+    /// the watch with needCourses; queued, so it arrives even if the watch
+    /// app isn't running).
+    func sendCourse(_ json: String) {
+        let session = WCSession.default
+        guard WCSession.isSupported(), session.activationState == .activated,
+              session.isPaired, session.isWatchAppInstalled else { return }
+        session.transferUserInfo(["course": json])
+    }
+
     /// The round companion's state, from the page.
     func pushContext(_ json: String) {
         let session = WCSession.default

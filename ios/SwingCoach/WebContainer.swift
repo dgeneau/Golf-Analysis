@@ -87,6 +87,8 @@ struct WebContainer: UIViewRepresentable {
             case "watchStop": WatchLink.shared.stopSession()
             case "watchCtx":
                 if let json = body["json"] as? String { WatchLink.shared.pushContext(json) }
+            case "watchCourse":
+                if let json = body["json"] as? String { WatchLink.shared.sendCourse(json) }
             case "disconnect":
                 ble.disconnect()
                 LocationTrail.shared.stop()
