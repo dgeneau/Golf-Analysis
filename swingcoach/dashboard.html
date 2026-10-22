@@ -7876,6 +7876,14 @@ window._nativeSamples = (arr, meta) => {
       setSensorPref("watch");         // nothing else streaming: adopt the watch
     }
     watchFrameV = (meta && meta.v) || 1;
+    // Watch build 1 resent the tail of the previous swing when two swings
+    // were close together; the time going backwards then looked like a clock
+    // reset and the swing was counted twice (2 of 7 swings in Luke's first
+    // session). Keep only samples newer than the last one taken.
+    if (arr[0].t < watchRawLast - 30) watchRawLast = -Infinity;   // watch rebooted: new clock
+    arr = arr.filter(s => s.t > watchRawLast);
+    if (!arr.length) return;
+    watchRawLast = arr[arr.length - 1].t;
   } else {
     dotLastAt = Date.now();
     if (sensorPref === "watch") return;   // one sensor feeds the detector at a time
@@ -7910,7 +7918,7 @@ function setSensorPref(p){
   setConnectButton();
 }
 let watchInfo = null;        // {paired, installed, reachable} from a build-2 shell; null = can't tell
-let watchCapturing = false, watchFrameV = 1, watchLastAt = 0, dotLastAt = 0;
+let watchCapturing = false, watchFrameV = 1, watchLastAt = 0, dotLastAt = 0, watchRawLast = -Infinity;
 function dotLive(){ return Date.now() - dotLastAt < 5000; }
 function sensorActive(){
   if (!NATIVE_BLE) return !!bleDevice;
