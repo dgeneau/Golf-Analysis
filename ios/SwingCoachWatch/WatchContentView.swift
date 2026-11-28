@@ -266,6 +266,9 @@ private struct SwingPage: View {
 
 private struct SessionPage: View {
     @EnvironmentObject var motion: WatchMotionManager
+    @ObservedObject var round = RoundModel.shared
+    @AppStorage(Haptics.key) private var haptics = "on"
+    @State private var askEnd = false
 
     var body: some View {
         VStack(spacing: 8) {
@@ -291,13 +294,25 @@ private struct SessionPage: View {
                     .kerning(1.2)
             }
             Spacer()
-            Button(action: { motion.state == .capturing ? motion.stop() : motion.start() }) {
+            Button(action: {
+                if motion.state == .capturing {
+                    if round.active { askEnd = true } else { motion.stop() }
+                } else { motion.start() }
+            }) {
                 Text(motion.state == .capturing ? "Stop" : "Start session")
                     .font(.system(size: 15, weight: .semibold))
             }
             .tint(motion.state == .capturing ? .red : .blue)
+            Toggle("Wrist taps", isOn: Binding(get: { haptics != "off" },
+                                                set: { haptics = $0 ? "on" : "off" }))
+                .font(.system(size: 13))
         }
         .padding(.horizontal, 4)
+        .confirmationDialog("A round is in progress", isPresented: $askEnd) {
+            Button("End round", role: .destructive) { round.endRound() }   // also stops capture
+            Button("Stop capture only") { motion.stop() }
+            Button("Keep going", role: .cancel) {}
+        }
     }
 
     private var stateLabel: String {

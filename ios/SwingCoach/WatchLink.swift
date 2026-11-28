@@ -89,6 +89,9 @@ final class WatchLink: NSObject {
         let installed = ok && (s?.isWatchAppInstalled ?? false)
         let reachable = ok && (s?.isReachable ?? false)
         let code = "window._nativeWatch && window._nativeWatch({paired:\(paired),installed:\(installed),reachable:\(reachable)});"
+        // Ask the watch what it's doing, so a freshly loaded page knows
+        // whether a session is running (it answers with a capturing/stopped event).
+        if reachable, let s { s.sendMessage(["cmd": "status"], replyHandler: nil, errorHandler: nil) }
         DispatchQueue.main.async { [self] in js(code) }
     }
 

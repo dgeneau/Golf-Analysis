@@ -171,6 +171,8 @@ final class RoundModel: NSObject, ObservableObject {
             // phone hasn't caught up with one started here.)
             active = false
             stopGPS()
+            // The round is over, so is the capture session it was running.
+            if WatchMotionManager.shared.state == .capturing { WatchMotionManager.shared.stop() }
         }
         persist()
     }
@@ -418,7 +420,7 @@ final class RoundModel: NSObject, ObservableObject {
         if next > 18 { next = shown(1) == 0 ? 1 : 99 }
         guard next <= 18, let tee = holes[next]?.tee, dist(l.coordinate, tee) < 35 else { return }
         goTo(next)
-        WKInterfaceDevice.current().play(.notification)
+        Haptics.tap(.notification)
     }
 
     // MARK: geometry

@@ -259,6 +259,12 @@ final class WatchMotionManager: NSObject, ObservableObject {
         let quick = SwingQuick.analyse(
             seg.map { QSample(t: $0.t, ax: $0.ax, ay: $0.ay, az: $0.az, gx: $0.gx, gy: $0.gy, gz: $0.gz) },
             leverM: round.clubLeverM)
+        // The burst detector here is deliberately loose (anything past
+        // 450 deg/s: a waggle, pulling a club, a gesture). The phone runs the
+        // same segmentation as SwingQuick and drops whatever it rejects, so a
+        // burst that isn't a swing is dropped here too: no send, no count, no
+        // buzz. That was most of "it buzzes too much".
+        guard let quick else { return }
         round.didSwing(quick)
         swingId &+= 1
         let t0 = seg[0].t
@@ -287,7 +293,9 @@ final class WatchMotionManager: NSObject, ObservableObject {
             send(d)
         }
         swingCount += 1
-        WKInterfaceDevice.current().play(.success)
+        // Held-out swings (implausible timing) are still sent so the phone can
+        // record them, but only a real swing earns a tap — a light one.
+        if quick.implausible == nil { Haptics.tap(.click) }
     }
 
     private func send(_ data: Data) {
@@ -345,6 +353,9 @@ extension WatchMotionManager: WCSessionDelegate {
         DispatchQueue.main.async {
             switch cmd {
             case "stop": if self.state == .capturing || self.state == .starting { self.stop() }
+            case "status":   // the phone (re)loaded and asks what we're doing
+                self.sendEvent(self.state == .capturing ? "capturing" : "stopped",
+                               extra: self.state == .capturing ? ["rate": self.highRate ? 200 : 100] : [:])
             case "start": self.start()
             default: break
             }

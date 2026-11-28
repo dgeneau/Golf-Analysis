@@ -8037,8 +8037,11 @@ function watchFollowRound(start){
       setSensorStatus("connected", "Starting Downrange on your watch…");
       window.webkit.messageHandlers.swingcoach.postMessage({cmd: "watchStart"});
     } else toast("Start the session on your watch");
-  } else if (sensorPref === "watch" && watchCapturing){
-    watchStop();
+  } else if (sensorPref === "watch"){
+    // Always ask: after a page reload this side may not know the watch is
+    // still capturing, and stopping an idle watch is harmless.
+    if (watchInfo) window.webkit.messageHandlers.swingcoach.postMessage({cmd: "watchStop"});
+    else if (watchCapturing) toast("Tap Stop on the watch to end the session");
   }
 }
 function watchCtx(){
@@ -8136,7 +8139,10 @@ window._watchCmd = c => {
     return;
   } else if (c.cmd === "endRound"){
     if (round && !round.endedAt && round.startedAt === +c.id){
+      // Same as ending it here (mEndBtn), minus stopping the watch: it did that.
       round.endedAt = Date.now(); saveRound();
+      stopGps(); try { if (wakeLock) wakeLock.release(); } catch (e) {}
+      if (typeof mobileEligible === "function" && mobileEligible() && uiMode === "round") mScreen = "roundsummary";
       toast("Round ended on your watch");
     }
   } else if (c.cmd === "hole" && round && !round.endedAt){
