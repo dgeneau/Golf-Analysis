@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// Swipe up/down between pages (watchOS vertical paging).
-/// On a round: Hole → Score → Card → Last swing → Session.
-/// On the range: Last swing → Session.
+/// Swipe up/down between pages (watchOS vertical paging). The watch leads:
+/// - Nothing running: Home (Range session / Play a round) → Session.
+/// - On the range: Last swing → Session.
+/// - On a round: Hole → Score → Card → Last swing → Session.
 struct WatchContentView: View {
     @EnvironmentObject var motion: WatchMotionManager
     @ObservedObject var round = RoundModel.shared
@@ -14,10 +15,12 @@ struct WatchContentView: View {
                 HolePage(picking: $picking)
                 ScorePage()
                 CardPage()
+                SwingPage(picking: $picking)
+            } else if motion.state == .capturing || motion.state == .starting {
+                SwingPage(picking: $picking)
             } else {
-                StartRoundPage()
+                HomePage()
             }
-            SwingPage(picking: $picking)
             SessionPage()
         }
         .tabViewStyle(.verticalPage)
@@ -120,10 +123,40 @@ private struct ScorePage: View {
     }
 }
 
+// MARK: - Home: start practice or a round, right here
+
+private struct HomePage: View {
+    @EnvironmentObject var motion: WatchMotionManager
+    @State private var choosingCourse = false
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Text("Downrange").font(.system(size: 17, weight: .semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 0)
+            Button { motion.start() } label: {
+                Label("Range session", systemImage: "figure.golf")
+                    .font(.system(size: 15, weight: .semibold)).frame(maxWidth: .infinity)
+            }
+            .tint(.green)
+            Button { choosingCourse = true } label: {
+                Label("Play a round", systemImage: "flag")
+                    .font(.system(size: 15, weight: .semibold)).frame(maxWidth: .infinity)
+            }
+            Spacer(minLength: 0)
+            Text("Your iPhone follows along and keeps every swing.")
+                .font(.system(size: 10)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        }
+        .padding(.horizontal, 4)
+        .sheet(isPresented: $choosingCourse) { StartRoundPage() }
+    }
+}
+
 // MARK: - Start a round from the watch (course library from the phone)
 
 private struct StartRoundPage: View {
     @ObservedObject var round = RoundModel.shared
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         List {
@@ -133,7 +166,7 @@ private struct StartRoundPage: View {
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 ForEach(round.sortedLibrary) { e in
-                    Button { round.startRound(e.id) } label: {
+                    Button { round.startRound(e.id); dismiss() } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(e.name).font(.system(size: 15, weight: .semibold)).lineLimit(2)
                             Text(e.have ? (round.distanceText(e) ?? "Tap to start") : "Syncing from phone…")

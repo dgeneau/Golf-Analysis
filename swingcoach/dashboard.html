@@ -1088,7 +1088,7 @@
           <circle cx="12" cy="78" r="4.5" fill="#b4632f"/>
         </svg>
         <h2 class="serif obh">Feedback on every swing</h2>
-        <p class="obp">Downrange reads your swing from one small sensor on your wrist — your tempo, club path and speed, plus one thing to work on after each shot.</p>
+        <p class="obp" id="obP0">Downrange reads your swing from one small sensor on your wrist — your tempo, club path and speed, plus one thing to work on after each shot.</p>
       </div>
       <div class="obstep" data-step="1" hidden>
         <svg class="obart" viewBox="0 0 120 90" fill="none" aria-hidden="true">
@@ -1098,7 +1098,7 @@
           <circle cx="60" cy="37" r="5" fill="#b4632f"/>
         </svg>
         <h2 class="serif obh">Wear it on your lead wrist</h2>
-        <p class="obp">Strap the sensor to your <b>lead wrist</b> (left, for right-handed golfers), flat on top of the wrist. Keep the strap snug so it can't rotate — that's what keeps your numbers honest.</p>
+        <p class="obp" id="obP1">Strap the sensor to your <b>lead wrist</b> (left, for right-handed golfers), flat on top of the wrist. Keep the strap snug so it can't rotate — that's what keeps your numbers honest.</p>
       </div>
       <div class="obstep" data-step="2" hidden>
         <div class="obart" style="display:flex;align-items:center;justify-content:center">
@@ -1147,6 +1147,7 @@
         <h2 id="mEmptyTitle">Connect your sensor</h2>
         <p id="mEmptySub"></p>
         <button class="mprimary" id="mConnectBtn">Connect sensor</button>
+        <button id="mOtherSensor" hidden style="margin-top:10px;border:0;background:transparent;color:#6e6a5f;font:500 13px 'IBM Plex Sans',system-ui;padding:6px;text-decoration:underline">Use a different sensor</button>
         <button id="mHowItWorks" style="margin-top:14px;border:0;background:transparent;color:#6e6a5f;font:500 13px 'IBM Plex Sans',system-ui;padding:6px">New here? How it works</button>
       </div>
       <div class="mswipe" id="mSwipe">
@@ -2738,7 +2739,7 @@ function tagSensor(sw, rec){
     if (wm && wm.stream) m.watch_stream = wm.stream;
     if (!Array.isArray(m.notes)) m.notes = [];
     m.notes.push(watchFrameV >= 2
-      ? "Apple Watch pilot: not yet checked against the DOT or a launch monitor."
+      ? "Apple Watch: speeds not yet checked against a launch monitor."
       : "Apple Watch pilot on watch build 1: tempo and speed don't depend on how the watch's axes are labelled, but path, hand path and wrist angles do, and build 1 labels them differently from the DOT. Install the next TestFlight build before reading those.");
   } else {
     m.sensor = "dot";
@@ -7927,10 +7928,25 @@ window._nativeDevices = list => {
    path and wrist angles from it are not comparable; tempo and speed don't
    depend on either. Build 2 sends DOT-convention frames and says so (v: 2). */
 const SENSOR_KEY = "sc-sensor";
+// The iPhone app is built around the Apple Watch: it is the sensor unless you
+// pick a DOT. A browser can't reach a watch, so there the DOT stays the default.
 let sensorPref = (() => {
-  try { return localStorage.getItem(SENSOR_KEY) === "watch" ? "watch" : "dot"; }
-  catch (e) { return "dot"; }
+  let v = null;
+  try { v = localStorage.getItem(SENSOR_KEY); } catch (e) {}
+  return v === "watch" || v === "dot" ? v : (NATIVE_BLE ? "watch" : "dot");
 })();
+const watchFirst = () => NATIVE_BLE && sensorPref === "watch";
+function connectLabel(){
+  if (!watchFirst()) return "Connect sensor";
+  if (watchInfo && watchInfo.paired === false) return "Pair an Apple Watch";
+  if (watchInfo && watchInfo.installed === false) return "Install on your watch";
+  return "Start on Apple Watch";
+}
+// The DOT chooser, for anyone not using the watch ("Use a different sensor").
+function chooseOtherSensor(){
+  openPicker();
+  window.webkit.messageHandlers.swingcoach.postMessage({cmd: "connect"});
+}
 function setSensorPref(p){
   sensorPref = p;
   try { localStorage.setItem(SENSOR_KEY, p); } catch (e) {}
@@ -7953,7 +7969,7 @@ function watchEvent(evt, detail){
   } else if (evt === "stopped"){
     watchCapturing = false;
     if (sensorPref === "watch")
-      setSensorStatus("disconnected", "Watch session ended. Tap Connect sensor to start it again.");
+      setSensorStatus("disconnected", "Watch session ended. Start it again on your watch, or here.");
   } else if (evt === "error"){
     watchCapturing = false;
     if (sensorPref === "watch")
@@ -8202,7 +8218,7 @@ function renderPicker(){
     name.textContent = "Apple Watch";
     const sub = document.createElement("small");
     sub.textContent = watchInfo && watchInfo.installed === false ? "app not installed"
-                    : sensorPref === "watch" ? "pilot · last used" : "pilot · Series 8+";
+                    : sensorPref === "watch" ? "current" : "recommended";
     b.append(name, sub);
     b.addEventListener("click", pickWatch);
     host.appendChild(b);
@@ -8298,7 +8314,7 @@ function setConnectButton(){
   const btn = document.getElementById("connectBtn");
   btn.hidden = false;
   const active = sensorActive();
-  btn.textContent = !active ? "Connect sensor"
+  btn.textContent = !active ? connectLabel()
     : NATIVE_BLE && sensorPref === "watch" ? "Stop watch session" : "Disconnect sensor";
   document.getElementById("csvBtn").hidden = rawLog.length === 0;
 }
@@ -8413,7 +8429,9 @@ function initBleMode(){
     if (NATIVE_BLE){
       if (sensorPref === "watch" && watchCapturing){
         watchStop();
-      } else if (sensorPref !== "watch" && nativeStreaming){
+      } else if (sensorPref === "watch"){
+        pickWatch();    // no chooser: the watch is the sensor
+      } else if (nativeStreaming){
         window.webkit.messageHandlers.swingcoach.postMessage({cmd: "disconnect"});
       } else {
         openPicker();   // fills in as Swift reports discovered DOTs
@@ -9270,6 +9288,7 @@ function initMobile(){
   el("obBack").addEventListener("click", () => { if (obStep > 0){ obStep--; renderOnboard(); } });
   el("obSkip").addEventListener("click", finishOnboard);
   el("mHowItWorks").addEventListener("click", replayOnboard);
+  el("mOtherSensor").addEventListener("click", chooseOtherSensor);
   // Simple / Detailed toggle
   el("mDetailToggle").addEventListener("click", () => setDetail(!mDetail));
   // metric explainers: any element tagged data-explain opens the sheet
@@ -9346,7 +9365,9 @@ function initMobile(){
   const wireDrillScreen = (screenId, prefix) => {
     el(prefix + "Back").addEventListener("click", () => exitDrill("drills"));
     el(prefix + "DoneBtn").addEventListener("click", finishDrill);
-    el(prefix + "ConnectBtn").addEventListener("click", () => document.getElementById("connectBtn").click());
+    // drills need a DOT: with the watch as the sensor this opens the DOT chooser
+    el(prefix + "ConnectBtn").addEventListener("click", () =>
+      watchFirst() ? chooseOtherSensor() : document.getElementById("connectBtn").click());
     el(prefix + "Mode").addEventListener("click", () => setDrillGuided(!drillGuided));
     el(prefix + "ArmBtn").addEventListener("click", armDrill);
     el(prefix + "CsvBtn").addEventListener("click", exportDrillCsv);
@@ -9591,6 +9612,13 @@ function mDistShort(m){ return m == null ? "—" : distDisp(m); }
 let obStep = 0;
 function onboarded(){ try { return localStorage.getItem("sc-onboarded") === "1"; } catch (e){ return false; } }
 function renderOnboard(){
+  if (watchFirst()){
+    document.getElementById("obP0").textContent =
+      "Downrange reads your swing from the Apple Watch on your wrist: your tempo, path and speed after every shot, and distances, club and score on the course.";
+    document.getElementById("obP1").innerHTML =
+      "Wear your watch on your <b>lead wrist</b> (left, for right-handed golfers) with the band snug, so it can't slide or spin. "
+      + "Install Downrange from the Watch app on this iPhone, and allow Health access for workouts when asked: it keeps capture running with your wrist down.";
+  }
   const steps = document.querySelectorAll("#mOnboard .obstep");
   steps.forEach(s => { s.hidden = (+s.dataset.step !== obStep); });
   document.getElementById("obBack").hidden = obStep === 0;
@@ -9673,8 +9701,13 @@ function renderMobile(){
   const ui = SENSOR_UI[STATUS.state] || SENSOR_UI.starting;
   const dot = el("mDot");
   dot.className = "mdot" + (ui.cls.includes("err") ? " err" : ui.cls.includes("ok") && !battLow() ? " ok" : "");
-  el("mStatusTxt").textContent =
-    (STATUS.state === "ready" ? (sensorPref === "watch" ? "Listening · Watch" : "Listening") : ui.label) + battTxt();
+  el("mStatusTxt").textContent = watchFirst()
+    ? (STATUS.state === "ready" ? "Listening · Watch"
+       : watchInfo && watchInfo.paired === false ? "No watch paired"
+       : watchInfo && watchInfo.installed === false ? "Not on your watch yet"
+       : STATUS.state === "connected" ? "Starting watch…"
+       : STATUS.state === "error" ? "Watch error" : "Watch idle")
+    : (STATUS.state === "ready" ? "Listening" : ui.label) + battTxt();
 
   if (mScreen === "range") renderMRange();
   else if (mScreen === "round") renderMRound();
@@ -9796,7 +9829,15 @@ function renderMRange(){
         : sensorPref === "watch" ? "Swing away. Each swing reaches the phone a second or two after you finish."
         : "Listening for swings — your first tempo lands right here.")
       : failed ? STATUS.detail   // actionable failure copy from the connect handler
-      : "Strap the DOT to your lead wrist, pick your club up top, and connect to see tempo, path and club speed live.";
+      : watchFirst()
+        ? (watchInfo && watchInfo.paired === false
+            ? "Downrange works with an Apple Watch on your lead wrist. Pair one with this iPhone to get started."
+            : watchInfo && watchInfo.installed === false
+            ? "On this iPhone open the Watch app, scroll to Available Apps and install Downrange. Then start a session on the watch or here."
+            : "Wear your Apple Watch on your lead wrist. Start a session on the watch, or tap below, and swing: tempo, path and club speed land here.")
+        : "Strap the DOT to your lead wrist, pick your club up top, and connect to see tempo, path and club speed live.";
+    el("mConnectBtn").textContent = connectLabel();
+    el("mOtherSensor").hidden = !NATIVE_BLE || connected;
     el("mRail").textContent = "";
     return;
   }
@@ -11665,12 +11706,18 @@ function renderMPutt(){
     return;
   }
   el("mPuttArm").hidden = true;
-  el("mPuttConnectBtn").hidden = connected;
+  // The watch only ships full-swing bursts, so drills still need a DOT.
+  const needDotPutt = watchFirst() && !has;
+  el("mPuttConnectBtn").hidden = connected && !needDotPutt;
+  el("mPuttConnectBtn").textContent = needDotPutt ? "Use a Movella DOT" : connectLabel();
   el("mPuttEmpty").hidden = has;
   el("mPuttBody").hidden = !has;
   if (!has){
-    el("mPuttEmptyTitle").textContent = connected ? "Ready when you are" : "Connect your sensor";
-    el("mPuttEmptySub").textContent = !connected
+    el("mPuttEmptyTitle").textContent = needDotPutt ? "Putting needs a DOT for now"
+      : connected ? "Ready when you are" : "Connect your sensor";
+    el("mPuttEmptySub").textContent = needDotPutt
+      ? "The watch only picks up full swings, so the putting drill still needs a Movella DOT on your lead wrist. Your watch sessions and rounds are unaffected."
+      : !connected
       ? "Set your phone down by the hole, strap the DOT to your lead wrist, and connect. Then just putt — each stroke lands here."
       : drillGuided
         ? "Tap Putt for a 3-2-1 count-in, then stroke to the beats. It only listens during the stroke, so setting up won't trip it."
@@ -11720,12 +11767,18 @@ function renderMChip(){
     return;
   }
   el("mChipArm").hidden = true;
-  el("mChipConnectBtn").hidden = connected;
+  // The watch only ships full-swing bursts, so drills still need a DOT.
+  const needDotChip = watchFirst() && !has;
+  el("mChipConnectBtn").hidden = connected && !needDotChip;
+  el("mChipConnectBtn").textContent = needDotChip ? "Use a Movella DOT" : connectLabel();
   el("mChipEmpty").hidden = has;
   el("mChipBody").hidden = !has;
   if (!has){
-    el("mChipEmptyTitle").textContent = connected ? "Ready when you are" : "Connect your sensor";
-    el("mChipEmptySub").textContent = !connected
+    el("mChipEmptyTitle").textContent = needDotChip ? "Chipping needs a DOT for now"
+      : connected ? "Ready when you are" : "Connect your sensor";
+    el("mChipEmptySub").textContent = needDotChip
+      ? "The watch only picks up full swings, so the chipping drill still needs a Movella DOT on your lead wrist. Your watch sessions and rounds are unaffected."
+      : !connected
       ? "Strap the DOT to your lead wrist and connect. Pick a target, then chip — the drill grooves a repeatable stroke length for distance control."
       : drillGuided
         ? "Tap Chip for a 3-2-1 count-in, then chip to the beats. It only listens during the stroke, so practice swings won't trip it."
