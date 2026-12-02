@@ -193,6 +193,10 @@ final class WatchLink: NSObject {
             tag += ",club:'\(club)'"
         }
         if let hole = meta["hole"] as? Int { tag += ",hole:\(hole)" }
+        // stream health: pauses so far, seconds missed, how long it had been running
+        for k in ["pauses", "pausedS", "runS"] {
+            if let v = (meta[k] as? NSNumber)?.doubleValue, v.isFinite { tag += ",\(k):\(v)" }
+        }
         DispatchQueue.main.async { [self] in
             chunks[id, default: [:]][idx] = out
             guard chunks[id]?.count == total else { return }
@@ -230,7 +234,8 @@ final class WatchLink: NSObject {
         switch evt {
         case "capturing":
             let rate = (msg["rate"] as? Int) ?? 200
-            event("capturing", "Apple Watch capturing at \(rate) Hz")
+            let warn = (msg["warn"] as? String).map { " — " + $0 } ?? ""
+            event("capturing", "Apple Watch capturing at \(rate) Hz" + warn)
         case "stopped":
             event("stopped")
         case "error":

@@ -11,8 +11,14 @@ import WatchKit
 /// - Series 8 / Ultra and later (watchOS 10+): CMBatchedSensorManager device
 ///   motion at 200 Hz — Apple's API built for golf-swing analysis. Requires
 ///   an active HealthKit workout session.
-/// - Older watches: CMMotionManager device motion at 100 Hz (accelerometer
-///   clips around ±8 g on fast swings — flagged in the UI).
+/// - Older watches: CMMotionManager device motion at 100 Hz. (Measured on a
+///   Series 4, 2026-12-01: no clipping up to 30 g / 1,940 deg/s, and the
+///   impact shock is clearly visible — see claude/series4-range-session.md.)
+///
+/// Both need the HealthKit workout session to keep running with the screen
+/// off. If it isn't, the stream pauses whenever the screen goes dark and
+/// swings in those pauses are never seen — so pauses are counted, shown on
+/// the Session page and shipped with each swing.
 ///
 /// Detection here is deliberately crude (gyro burst → quiet → cut segment);
 /// the real segmentation/metrics run in the shared pipeline on the phone.
@@ -27,11 +33,31 @@ final class WatchMotionManager: NSObject, ObservableObject {
     @Published var detail = ""
     @Published var swingCount = 0
     @Published var highRate = true
+    /// Why capture may stop with the screen off (missing Health permission,
+    /// workout session failed), or "" when the session is running properly.
+    @Published var warning = ""
+    /// Sensor-stream pauses this session (gaps > 0.5 s in sensor time).
+    @Published var pauses = 0
+    @Published var pausedSeconds = 0.0
 
     private let health = HKHealthStore()
     private var workout: HKWorkoutSession?
     private let batched = CMBatchedSensorManager()
     private let classic = CMMotionManager()
+    // Older-watch motion goes to its own queue, not .main: the main thread is
+    // throttled or stopped while the app is in the background.
+    private let motionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "downrange.motion"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    // pause bookkeeping, touched only on the sensor queue
+    private var lastFeedT: Double?
+    private var streamStartT = 0.0
+    private var pauseCount = 0
+    private var pausedTotal = 0.0
 
     // ring buffer of converted samples (~12 s at 200 Hz)
     private struct S {
@@ -74,7 +100,14 @@ final class WatchMotionManager: NSObject, ObservableObject {
         state = .starting
         detail = "requesting permissions…"
         health.requestAuthorization(toShare: [HKObjectType.workoutType()], read: []) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.beginCapture() }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // Without permission to save workouts the session can't keep the
+                // app awake: capture would only run while the screen is on.
+                self.warning = self.health.authorizationStatus(for: HKObjectType.workoutType()) == .sharingAuthorized
+                    ? "" : "Health permission for workouts is off, so capture pauses when the screen goes dark. On your iPhone: Health → profile → Apps → Downrange → turn Workouts on."
+                self.beginCapture()
+            }
         }
     }
 
@@ -92,6 +125,7 @@ final class WatchMotionManager: NSObject, ObservableObject {
         cfg.locationType = .outdoor
         do {
             workout = try HKWorkoutSession(healthStore: health, configuration: cfg)
+            workout?.delegate = self
             workout?.startActivity(with: Date())
         } catch {
             state = .error
@@ -101,6 +135,11 @@ final class WatchMotionManager: NSObject, ObservableObject {
         }
         buf.removeAll(keepingCapacity: true)
         burstT = nil
+        lastFeedT = nil
+        pauseCount = 0
+        pausedTotal = 0
+        pauses = 0
+        pausedSeconds = 0
         if CMBatchedSensorManager.isDeviceMotionSupported {
             highRate = true
             batched.startDeviceMotionUpdates { [weak self] batch, error in
@@ -119,11 +158,11 @@ final class WatchMotionManager: NSObject, ObservableObject {
         } else if classic.isDeviceMotionAvailable {
             highRate = false
             classic.deviceMotionUpdateInterval = 1.0 / 100.0
-            classic.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: .main) { [weak self] dm, _ in
+            classic.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: motionQueue) { [weak self] dm, _ in
                 if let dm { self?.feed(dm) }
             }
             state = .capturing
-            detail = "older watch: 100 Hz, accel can clip on fast swings"
+            detail = "older watch: 100 Hz"
         } else {
             state = .unsupported
             detail = "this watch doesn't expose motion data"
@@ -132,7 +171,9 @@ final class WatchMotionManager: NSObject, ObservableObject {
             workout = nil
             return
         }
-        sendEvent("capturing", extra: ["rate": highRate ? 200 : 100])
+        var extra: [String: Any] = ["rate": highRate ? 200 : 100]
+        if !warning.isEmpty { extra["warn"] = warning }
+        sendEvent("capturing", extra: extra)
     }
 
     func stop() {
@@ -162,6 +203,21 @@ final class WatchMotionManager: NSObject, ObservableObject {
     // version 2 ("SWG2") so old and new data never get mixed up.
 
     private func feed(_ dm: CMDeviceMotion) {
+        // A gap in sensor time means the stream stopped (screen off with no
+        // running workout session, most likely). Anything swung then is lost.
+        if let last = lastFeedT {
+            let gap = dm.timestamp - last
+            if gap > 0.5 {
+                pauseCount += 1
+                pausedTotal += gap
+                streamStartT = dm.timestamp
+                let n = pauseCount, tot = pausedTotal
+                DispatchQueue.main.async { self.pauses = n; self.pausedSeconds = tot }
+            }
+        } else {
+            streamStartT = dm.timestamp
+        }
+        lastFeedT = dm.timestamp
         var q = dm.attitude.quaternion
         // CoreMotion doesn't spell out which way its quaternion turns. Gravity
         // settles it: device-frame gravity turned into the reference frame
@@ -235,7 +291,13 @@ final class WatchMotionManager: NSObject, ObservableObject {
             if let last = seg.last { lastShippedT = last.t }
             burstT = nil
             cooldownUntil = s.t + 0.5
-            ship(seg)
+            // stream health travels with the swing, so the phone can tell a
+            // swing caught just after a pause from one in a continuous stream
+            let stream: [String: Any] = [
+                "pauses": pauseCount, "pausedS": (pausedTotal * 10).rounded() / 10,
+                "runS": seg.first.map { (($0.t - streamStartT) * 10).rounded() / 10 } ?? 0,
+            ]
+            ship(seg, stream: stream)
         }
     }
 
@@ -247,14 +309,14 @@ final class WatchMotionManager: NSObject, ObservableObject {
     //   UInt32 sampleCount · then per sample 10×Float32:
     //   dt(from t0), roll, pitch, yaw, ax, ay, az, gx, gy, gz
 
-    private func ship(_ seg: [S]) {
+    private func ship(_ seg: [S], stream: [String: Any]) {
         guard seg.count >= 40 else { return }   // noise, not a swing
         // On the main thread: the round model (club, hole) lives there, and
         // the wrist read-out is a few milliseconds of arithmetic.
-        DispatchQueue.main.async { self.shipOnMain(seg) }
+        DispatchQueue.main.async { self.shipOnMain(seg, stream: stream) }
     }
 
-    private func shipOnMain(_ seg: [S]) {
+    private func shipOnMain(_ seg: [S], stream: [String: Any]) {
         let round = RoundModel.shared
         let quick = SwingQuick.analyse(
             seg.map { QSample(t: $0.t, ax: $0.ax, ay: $0.ay, az: $0.az, gx: $0.gx, gy: $0.gy, gz: $0.gz) },
@@ -269,7 +331,9 @@ final class WatchMotionManager: NSObject, ObservableObject {
         swingId &+= 1
         let t0 = seg[0].t
         // Trailer on every chunk: UInt16 length + JSON {club, hole, ep0} — see WatchLink.handle.
-        let metaJSON = (try? JSONSerialization.data(withJSONObject: round.swingMeta(t0: t0))) ?? Data()
+        var meta = round.swingMeta(t0: t0)
+        meta.merge(stream) { a, _ in a }
+        let metaJSON = (try? JSONSerialization.data(withJSONObject: meta)) ?? Data()
         let perChunk = 700
         let chunks = stride(from: 0, to: seg.count, by: perChunk).map {
             Array(seg[$0..<min($0 + perChunk, seg.count)])
@@ -322,6 +386,27 @@ final class WatchMotionManager: NSObject, ObservableObject {
 }
 
 // MARK: - WCSessionDelegate (watch side)
+
+// MARK: - Workout session: is it actually keeping the app alive?
+
+extension WatchMotionManager: HKWorkoutSessionDelegate {
+    func workoutSession(_ workoutSession: HKWorkoutSession, didChangeTo toState: HKWorkoutSessionState,
+                        from fromState: HKWorkoutSessionState, date: Date) {
+        DispatchQueue.main.async {
+            if toState == .running, self.warning.hasPrefix("The workout session") { self.warning = "" }
+            if toState == .ended || toState == .stopped, self.state == .capturing {
+                self.warning = "The workout session ended, so capture pauses when the screen goes dark. Stop and start the session again."
+                self.sendEvent("capturing", extra: ["rate": self.highRate ? 200 : 100, "warn": self.warning])
+            }
+        }
+    }
+    func workoutSession(_ workoutSession: HKWorkoutSession, didFailWithError error: Error) {
+        DispatchQueue.main.async {
+            self.warning = "The workout session failed (\(error.localizedDescription)), so capture pauses when the screen goes dark."
+            self.sendEvent("capturing", extra: ["rate": self.highRate ? 200 : 100, "warn": self.warning])
+        }
+    }
+}
 
 extension WatchMotionManager: WCSessionDelegate {
     func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState,

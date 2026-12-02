@@ -2732,6 +2732,10 @@ function tagSensor(sw, rec){
   if ((ss[rec.iImpact] || {}).src === "watch"){
     m.sensor = "apple_watch";
     m.sensor_frame_v = watchFrameV;
+    // Did the watch's stream run continuously up to this swing? run_s under
+    // ~3 s means it had only just restarted (see series4-range-session.md).
+    const wm = ss[rec.iImpact].wm;
+    if (wm && wm.stream) m.watch_stream = wm.stream;
     if (!Array.isArray(m.notes)) m.notes = [];
     m.notes.push(watchFrameV >= 2
       ? "Apple Watch pilot: not yet checked against the DOT or a launch monitor."
@@ -7899,7 +7903,10 @@ window._nativeSamples = (arr, meta) => {
   }
   // The watch says which club and hole each swing belongs to; it rides on the
   // samples so a swing replayed long after (phone was locked) keeps them.
-  const wm = (src === "watch" && meta && (meta.club || meta.hole)) ? {club: meta.club || null, hole: meta.hole || null} : null;
+  const wm = (src === "watch" && meta && (meta.club || meta.hole || meta.pauses != null))
+    ? {club: meta.club || null, hole: meta.hole || null,
+       stream: meta.pauses != null ? {pauses: +meta.pauses, paused_s: +meta.pausedS || 0, run_s: +meta.runS || 0} : null}
+    : null;
   if (typeof window._feedSample === "function")
     for (const s of arr){ s.src = src; if (wm) s.wm = wm; window._feedSample(s); }
 };

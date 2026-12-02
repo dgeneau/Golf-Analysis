@@ -283,6 +283,18 @@ private struct SessionPage: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if !motion.warning.isEmpty {
+                Text(motion.warning)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if motion.pauses > 0 {
+                Text("Sensor paused \(motion.pauses)× · \(Int(motion.pausedSeconds)) s missed")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             Spacer()
             VStack(spacing: 0) {
                 Text("\(motion.swingCount)")
